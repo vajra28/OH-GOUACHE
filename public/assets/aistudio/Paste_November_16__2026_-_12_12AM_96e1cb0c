@@ -1,0 +1,895 @@
+PACKAGE: GouacheKit (3)newtest06.ccx (UXP)
+
+=== FILE: engine.js ===
+// Gouache texture engine: pure JS, no Photoshop dependencies.
+const clamp = (x, a, b) => (x < a ? a : x > b ? b : x);
+const sstep = (a, b, x) => { const t = clamp((x - a) / (b - a), 0, 1); return t * t * (3 - 2 * t); };
+
+function createRng(seed) {
+  let s = (seed >>> 0) || 1;
+  return () => {
+    s ^= s << 13; s >>>= 0;
+    s ^= s >>> 17; s >>>= 0;
+    s ^= s << 5; s >>>= 0;
+    return s / 4294967296;
+  };
+}
+
+const hash = (a, b, c) => {
+  let x = Math.imul(a | 0, 374761393) ^ Math.imul(b | 0, 668265263) ^ Math.imul(c | 0, 1274126177);
+  x = Math.imul(x ^ (x >>> 13), 1274126177); x ^= x >>> 16;
+  return (x >>> 0) / 4294967296;
+};
+
+const vnoise = (x, y, s) => {
+  const xi = Math.floor(x), yi = Math.floor(y), xf = x - xi, yf = y - yi;
+  const u = xf * xf * (3 - 2 * xf), v = yf * yf * (3 - 2 * yf);
+  const a = hash(xi, yi, s), b = hash(xi + 1, yi, s), c = hash(xi, yi + 1, s), d = hash(xi + 1, yi + 1, s);
+  return a + (b - a) * u + (c - a) * v + (a - b - c + d) * u * v;
+};
+
+function rgb2hsl(r, g, b) {
+  r /= 255; g /= 255; b /= 255;
+  const mx = Math.max(r, g, b), mn = Math.min(r, g, b), d = mx - mn, l = (mx + mn) / 2;
+  let h = 0, s = 0;
+  if (d > 0) {
+    s = l > .5 ? d / (2 - mx - mn) : d / (mx + mn);
+    h = mx === r ? (g - b) / d + (g < b ? 6 : 0) : mx === g ? (b - r) / d + 2 : (r - g) / d + 4;
+    h *= 60;
+  }
+  return [h, s, l];
+}
+
+function hsl2rgb(h, s, l) {
+  h = ((h % 360) + 360) % 360;
+  const c = (1 - Math.abs(2 * l - 1)) * s, x = c * (1 - Math.abs((h / 60) % 2 - 1)), m = l - c / 2;
+  let r = 0, g = 0, b = 0;
+  if (h < 60) { r = c; g = x; } else if (h < 120) { r = x; g = c; } else if (h < 180) { g = c; b = x; }
+  else if (h < 240) { g = x; b = c; } else if (h < 300) { r = x; b = c; } else { r = c; b = x; }
+  return [(r + m) * 255, (g + m) * 255, (b + m) * 255];
+}
+
+// distance to nearest pixel where m === srcVal (chamfer, 2 passes)
+function chamfer(m, W, H, srcVal) {
+  const d = new Float32Array(W * H), INF = 1e9, a = 1, b = 1.41421356;
+  for (let i = 0; i < d.length; i++) d[i] = m[i] === srcVal ? 0 : INF;
+  for (let y = 0; y < H; y++) {
+    const row = y * W, prev = row - W;
+    for (let x = 0; x < W; x++) {
+      const i = row + x; let v = d[i]; if (v === 0) continue;
+      if (x > 0) { const t = d[i - 1] + a; if (t < v) v = t; if (y > 0) { const t2 = d[prev + x - 1] + b; if (t2 < v) v = t2; } }
+      if (y > 0) { const t = d[prev + x] + a; if (t < v) v = t; if (x < W - 1) { const t2 = d[prev + x + 1] + b; if (t2 < v) v = t2; } }
+      d[i] = v;
+    }
+  }
+  for (let y = H - 1; y >= 0; y--) {
+    const row = y * W, next = row + W;
+    for (let x = W - 1; x >= 0; x--) {
+      const i = row + x; let v = d[i]; if (v === 0) continue;
+      if (x < W - 1) { const t = d[i + 1] + a; if (t < v) v = t; if (y < H - 1) { const t2 = d[next + x + 1] + b; if (t2 < v) v = t2; } }
+      if (y < H - 1) { const t = d[next + x] + a; if (t < v) v = t; if (x > 0) { const t2 = d[next + x - 1] + b; if (t2 < v) v = t2; } }
+      d[i] = v;
+    }
+  }
+  return d;
+}
+
+// long axis of the shape (radians), or null if roughly round
+function principalAngle(mask, W, H) {
+  let n = 0, sx = 0, sy = 0, sxx = 0, syy = 0, sxy = 0;
+  for (let y = 0; y < H; y++) {
+    const row = y * W;
+    for (let x = 0; x < W; x++) if (mask[row + x]) { n++; sx += x; sy += y; sxx += x * x; syy += y * y; sxy += x * y; }
+  }
+  if (!n) return null;
+  const mx = sx / n, my = sy / n, cxx = sxx / n - mx * mx, cyy = syy / n - my * my, cxy = sxy / n - mx * my;
+  const tr = cxx + cyy, det = cxx * cyy - cxy * cxy, disc = Math.sqrt(Math.max(0, tr * tr / 4 - det));
+  const l1 = tr / 2 + disc, l2 = tr / 2 - disc;
+  return l1 / (l2 + 1e-6) > 1.3 ? 0.5 * Math.atan2(2 * cxy, cxx - cyy) : null;
+}
+
+function paint(p) {
+  const { mask, W, H, ox, oy, fg, bandW, bristleW, edge, dry, cv, wc = 0, blur = 0, wobble = 0, spacing = 1, curve = 0.25, phi, seed } = p;
+  const rng = createRng(seed);
+  const c0 = Math.cos(phi), s0 = Math.sin(phi);
+  const sp = clamp(spacing, 0.25, 2.5);
+  const crv = clamp(curve, 0, 1);
+
+  const sd = chamfer(mask, W, H, 0);
+  {
+    const dOut = chamfer(mask, W, H, 1);
+    for (let i = 0; i < sd.length; i++) sd[i] = mask[i] ? sd[i] - 0.5 : -(dOut[i] - 0.5);
+  }
+
+  const fingerMax = bandW * 0.58 * edge;
+  const wobPad = wobble * 1.25;
+  const blurPad = blur * 0.7;
+  const nearD = Math.max(fingerMax + 14, bandW * 0.78) + wobPad + blurPad;
+  const outer = Math.max(fingerMax, 10) + wobPad + blurPad + 8;
+
+  // High-contrast 128x128 cold-press paper tooth tile aligned in document space
+  const TILE = 128;
+  const toothTile = new Float32Array(TILE * TILE);
+  for (let ty = 0; ty < TILE; ty++) {
+    for (let tx = 0; tx < TILE; tx++) {
+      const fine = vnoise(tx * 0.68, ty * 0.68, seed + 5);
+      const med = vnoise(tx * 0.22, ty * 0.22, seed + 9);
+      const coarse = vnoise(tx * 0.09, ty * 0.09, seed + 13);
+      const rawT = fine * 0.50 + med * 0.34 + coarse * 0.16;
+      toothTile[ty * TILE + tx] = clamp((rawT - 0.5) * 1.45 + 0.5, 0, 1);
+    }
+  }
+
+  const N = W * H;
+  const covBuf = new Float32Array(N);
+  const out = new Uint8Array(N * 4);
+  const hasBlur = blur > 0.5, blurSpan = blur * 0.65;
+  const hasWobble = wobble > 0;
+  const invBristleW = 1 / bristleW;
+  let minAx = W, minAy = H, maxAx = -1, maxAy = -1;
+
+  for (let y = 0; y < H; y++) {
+    const Y = oy + y, row = y * W;
+    for (let x = 0; x < W; x++) {
+      const i = row + x, s = sd[i];
+      if (s < -outer) continue;
+      let cov = 1;
+      if (s < nearD) {
+        const X = ox + x, u = X * c0 + Y * s0, v = -X * s0 + Y * c0;
+        const b = Math.floor(v * invBristleW), b2 = b >> 1, b3 = b >> 2;
+        const xm = x > 1 ? x - 2 : 0, xp = x < W - 2 ? x + 2 : W - 1, ym = y > 1 ? y - 2 : 0, yp = y < H - 2 ? y + 2 : H - 1;
+        const nx = sd[row + xp] - sd[row + xm], ny = sd[yp * W + x] - sd[ym * W + x];
+        const dd = nx * c0 + ny * s0;
+        const e = dd * dd / (nx * nx + ny * ny + 1e-6);
+        const fn = vnoise(X * 0.12, Y * 0.12, seed + 6) - 0.5;
+        const fb = 0.42 * hash(b2, 21, seed) + 0.58 * hash(b3, 22, seed);
+        const side = ((hash(b2, 23, seed) - 0.5) * 4.5 + fn * 7) * edge;
+        const end = (fb - 0.44) * 1.9 * fingerMax + fn * 6 * edge;
+        const wob = hasWobble
+          ? wobble * (0.45 * Math.sin(u * 0.05 + v * 0.02 + seed) + 0.75 * (vnoise(X * 0.045, Y * 0.045, seed + 17) - 0.5))
+          : 0;
+        const sEdge = s + wob + side * (1 - e) + end * e;
+        cov = hasBlur ? sstep(-blurSpan, blurSpan, sEdge) : clamp(0.5 + sEdge, 0, 1);
+      }
+      if (cov > 0.002) {
+        covBuf[i] = cov;
+        if (x < minAx) minAx = x; if (x > maxAx) maxAx = x;
+        if (y < minAy) minAy = y; if (y > maxAy) maxAy = y;
+      }
+    }
+  }
+
+  if (maxAx < minAx) return out;
+
+  const [H0, S0, L0] = rgb2hsl(fg[0], fg[1], fg[2]);
+  const pickStrokeColors = (accentBoost) => {
+    const t = rng() + rng() - 1;
+    const hh = rng() * 2 - 1;
+    const ss = rng() * 2 - 1;
+    const hueSpan = (28 + 18 * accentBoost) * cv;
+    const strokeL = clamp(L0 + cv * (0.16 + 0.06 * accentBoost) * t, 0.02, 0.98);
+    let [r, g, b] = hsl2rgb(H0 + hueSpan * hh, clamp(S0 + cv * 0.18 * ss, 0, 1), strokeL);
+
+    let [r2, g2, b2] = hsl2rgb(
+      H0 + hueSpan * 1.15 * (rng() * 2 - 1),
+      clamp(S0 + cv * 0.20 * (rng() * 2 - 1), 0, 1),
+      clamp(strokeL + cv * 0.13 * (rng() * 2 - 1), 0.02, 0.98)
+    );
+
+    const gapSign = rng() > 0.5 ? 1 : -1;
+    const gapL = clamp(L0 + (rng() - 0.55) * 0.25, 0.02, 0.98);
+    let [gr, gg, gb] = hsl2rgb(H0 + gapSign * (18 + 16 * rng()) * (0.4 + cv), clamp(S0 * 0.95, 0, 1), gapL);
+
+    if (wc > 0) {
+      const tempRand = rng() * 2 - 1;
+      const strokeGreyHue = tempRand >= 0 ? 32 : 212;
+      const [tr, tg, tb] = hsl2rgb(strokeGreyHue, 0.20, strokeL);
+      const leanAmt = wc * Math.abs(tempRand) * 0.72;
+      r += (tr - r) * leanAmt; g += (tg - g) * leanAmt; b += (tb - b) * leanAmt;
+      r2 += (tr - r2) * leanAmt * 0.75; g2 += (tg - g2) * leanAmt * 0.75; b2 += (tb - b2) * leanAmt * 0.75;
+
+      const gapGreyHue = tempRand >= 0 ? 212 : 32;
+      const [ogr, ogg, ogb] = hsl2rgb(gapGreyHue, 0.22, gapL);
+      const gapLean = wc * (0.35 + 0.45 * rng());
+      gr += (ogr - gr) * gapLean; gg += (ogg - gg) * gapLean; gb += (ogb - gb) * gapLean;
+    }
+    return { r, g, b, r2, g2, b2, gr, gg, gb };
+  };
+
+  // Base gouache wash with pronounced cold-press paper tooth
+  const baseCol = pickStrokeColors(0);
+  const baseAlpha = clamp(1 - dry * 0.65 - Math.max(0, sp - 1) * 0.18, 0.14, 0.94);
+  for (let y = minAy; y <= maxAy; y++) {
+    const row = y * W, ty = ((oy + y) & 127) * TILE;
+    for (let x = minAx; x <= maxAx; x++) {
+      const i = row + x;
+      if (covBuf[i] <= 0) continue;
+      const tooth = toothTile[ty + ((ox + x) & 127)];
+      const mix = tooth * 0.55 * (0.35 + cv);
+      const o4 = i * 4;
+      out[o4] = baseCol.gr + (baseCol.r - baseCol.gr) * mix;
+      out[o4 + 1] = baseCol.gg + (baseCol.g - baseCol.gg) * mix;
+      out[o4 + 2] = baseCol.gb + (baseCol.b - baseCol.gb) * mix;
+      out[o4 + 3] = baseAlpha * (0.64 + 0.36 * tooth) * 255;
+    }
+  }
+
+  const PROF_N = 64;
+  const bristleProf = new Float32Array(PROF_N);
+  const tipStartProf = new Float32Array(PROF_N);
+  const tipEndProf = new Float32Array(PROF_N);
+  const profR = new Float32Array(PROF_N);
+  const profG = new Float32Array(PROF_N);
+  const profB = new Float32Array(PROF_N);
+  const hasDry = dry > 0.01;
+  const hasWc = wc > 0;
+  const toothGain = 0.08 + 0.14 * dry;
+
+  const stampStroke = (cx, cy, halfL, halfW, angle, bend, opacity, dryBias, accentBoost) => {
+    const cs = Math.cos(angle), sn = Math.sin(angle);
+    const col = pickStrokeColors(accentBoost);
+    const flipDir = rng() > 0.5 ? 1 : -1;
+
+    let bundle = 0.5 + 0.5 * rng();
+    const edgeFactor = 0.35 + 0.65 * edge;
+    for (let k = 0; k < PROF_N; k++) {
+      const uNorm = k / (PROF_N - 1);
+      const edgeDist = Math.min(uNorm, 1 - uNorm) * 2;
+      const edgeSoft = edgeDist < 0.10 ? edgeDist / 0.10 : 1;
+      if (k % 3 === 0) bundle = 0.22 + 0.78 * rng();
+      const hair = 0.40 + 0.60 * rng();
+      const ridge = edgeDist < 0.16 ? 1.10 : 1.0;
+      const rawBristle = bundle * hair;
+      bristleProf[k] = clamp((1 - edgeFactor * 0.45 + rawBristle * edgeFactor * 0.85) * edgeSoft * ridge, 0, 1);
+
+      tipStartProf[k] = 0.01 + (0.04 + 0.16 * edge) * (0.4 * bundle + 0.6 * rng());
+      tipEndProf[k] = 0.96 - (0.08 + 0.34 * edge) * (0.45 * (1 - bundle) + 0.55 * rng());
+
+      const pmix = clamp(0.45 + (rng() - 0.5) * 0.88 + (edgeDist < 0.14 ? 0.18 : 0), 0, 1);
+      const td = hasWc ? (rng() * 2 - 1) * wc * 14 : 0;
+      profR[k] = clamp(col.r + (col.r2 - col.r) * pmix + td, 0, 255);
+      profG[k] = clamp(col.g + (col.g2 - col.g) * pmix + td * 0.15, 0, 255);
+      profB[k] = clamp(col.b + (col.b2 - col.b) * pmix - td, 0, 255);
+    }
+
+    const rHalfX = Math.abs(halfL * cs) + Math.abs(halfW * sn) + Math.abs(bend) + 2;
+    const rHalfY = Math.abs(halfL * sn) + Math.abs(halfW * cs) + Math.abs(bend) + 2;
+    const x0 = Math.max(minAx, Math.floor(cx - rHalfX));
+    const x1 = Math.min(maxAx, Math.ceil(cx + rHalfX));
+    const y0 = Math.max(minAy, Math.floor(cy - rHalfY));
+    const y1 = Math.min(maxAy, Math.ceil(cy + rHalfY));
+
+    const invHalfL = 1 / halfL, invHalfW = 1 / (2 * halfW);
+    const dryThresh = dry * dryBias;
+    const hasBend = bend !== 0;
+
+    for (let y = y0; y <= y1; y++) {
+      const dy = y - cy, dx0 = x0 - cx;
+      let u = dx0 * cs + dy * sn;
+      let v = -dx0 * sn + dy * cs;
+      const row = y * W, ty = ((oy + y) & 127) * TILE;
+
+      for (let x = x0; x <= x1; x++, u += cs, v -= sn) {
+        const i = row + x;
+        if (covBuf[i] <= 0) continue;
+
+        const uNorm = u * invHalfL;
+        if (uNorm <= -1 || uNorm >= 1) continue;
+
+        const vCurve = hasBend ? v + bend * (uNorm * uNorm - 0.35) : v;
+        const vNorm = vCurve * invHalfW + 0.5;
+        if (vNorm <= 0 || vNorm >= 1) continue;
+
+        const pk = (vNorm * (PROF_N - 1)) | 0;
+        const brist = bristleProf[pk];
+        if (brist <= 0.04) continue;
+
+        const uProg = flipDir > 0 ? (uNorm + 1) * 0.5 : (1 - uNorm) * 0.5;
+        const tStart = tipStartProf[pk], tEnd = tipEndProf[pk];
+        if (uProg <= tStart - 0.05 || uProg >= tEnd + 0.14) continue;
+
+        let endMask = 1;
+        if (uProg < tStart) endMask = (uProg - (tStart - 0.05)) / 0.05;
+        else if (uProg > tEnd) endMask = (tEnd + 0.14 - uProg) / 0.14;
+
+        const tooth = toothTile[ty + ((ox + x) & 127)];
+        let sa = brist * endMask;
+
+        if (hasDry) {
+          const skip = dryThresh * (0.22 + 0.85 * uProg * uProg);
+          const dryDelta = (brist * 0.54 + tooth * 0.62) - skip;
+          if (dryDelta <= -0.10) continue;
+          if (dryDelta < 0.14) sa *= (dryDelta + 0.10) / 0.24;
+        }
+
+        sa *= opacity;
+        if (sa <= 0.02) continue;
+
+        const tShade = 1 + (tooth - 0.5) * toothGain;
+        const sr = clamp(profR[pk] * tShade, 0, 255);
+        const sg = clamp(profG[pk] * tShade, 0, 255);
+        const sb = clamp(profB[pk] * tShade, 0, 255);
+
+        const o4 = i * 4;
+        const da = out[o4 + 3] / 255;
+        if (da >= 0.99 || sa >= 0.98) {
+          out[o4] += (sr - out[o4]) * sa;
+          out[o4 + 1] += (sg - out[o4 + 1]) * sa;
+          out[o4 + 2] += (sb - out[o4 + 2]) * sa;
+          if (da < 1) out[o4 + 3] = (sa + da * (1 - sa)) * 255;
+        } else {
+          const outA = sa + da * (1 - sa);
+          const invOut = 1 / outA;
+          const dRem = da * (1 - sa);
+          out[o4] = (sr * sa + out[o4] * dRem) * invOut;
+          out[o4 + 1] = (sg * sa + out[o4 + 1] * dRem) * invOut;
+          out[o4 + 2] = (sb * sa + out[o4 + 2] * dRem) * invOut;
+          out[o4 + 3] = outA * 255;
+        }
+      }
+    }
+  };
+
+  // Pass 1: Shuffled stratified jittered strokes (straight & parallel when curve === 0)
+  const activeW = maxAx - minAx + 1, activeH = maxAy - minAy + 1;
+  const cell = Math.max(10, bandW * 1.15 * sp);
+  const cols = Math.max(1, Math.ceil(activeW / cell));
+  const rows = Math.max(1, Math.ceil(activeH / cell));
+  const maxGrid = 620;
+  const stepScale = cols * rows > maxGrid ? Math.sqrt((cols * rows) / maxGrid) : 1;
+  const effCell = cell * stepScale;
+  const eCols = Math.max(1, Math.ceil(activeW / effCell));
+  const eRows = Math.max(1, Math.ceil(activeH / effCell));
+
+  const indices = new Int32Array(eCols * eRows);
+  for (let i = 0; i < indices.length; i++) indices[i] = i;
+  for (let i = indices.length - 1; i > 0; i--) {
+    const j = (rng() * (i + 1)) | 0;
+    const tmp = indices[i]; indices[i] = indices[j]; indices[j] = tmp;
+  }
+
+  for (let idx = 0; idx < indices.length; idx++) {
+    const gIdx = indices[idx];
+    const gy = (gIdx / eCols) | 0, gx = gIdx - gy * eCols;
+    const cx = minAx + (gx + 0.15 + rng() * 0.70) * effCell;
+    const cy = minAy + (gy + 0.15 + rng() * 0.70) * effCell;
+    const ci = clamp(cy | 0, 0, H - 1) * W + clamp(cx | 0, 0, W - 1);
+    if (sd[ci] < -bandW * 0.5) continue;
+
+    const halfW = Math.max(5, bandW * (0.85 + rng() * 0.70) * 0.5);
+    const halfL = Math.max(12, bandW * (1.8 + rng() * 2.1) * 0.5);
+    const ang = phi + (rng() * 2 - 1) * (0.28 * crv);
+    const bend = (rng() * 2 - 1) * halfW * (1.25 * crv);
+    stampStroke(cx, cy, halfL, halfW, ang, bend, 0.80 + rng() * 0.18, 0.65, 0.2);
+  }
+
+  // Pass 2: Expressive secondary strokes & dabs (parallel when curve === 0)
+  const accentCount = clamp(Math.round((indices.length * 0.50) / Math.sqrt(sp)), 10, 280);
+  for (let k = 0; k < accentCount; k++) {
+    const cx = minAx + rng() * activeW;
+    const cy = minAy + rng() * activeH;
+    const ci = clamp(cy | 0, 0, H - 1) * W + clamp(cx | 0, 0, W - 1);
+    if (sd[ci] < -bandW * 0.4) continue;
+
+    const halfW = Math.max(4, bandW * (0.45 + rng() * 0.50) * 0.5);
+    const halfL = Math.max(10, bandW * (1.05 + rng() * 1.55) * 0.5);
+    const ang = phi + (rng() * 2 - 1) * (0.44 * crv);
+    const bend = (rng() * 2 - 1) * halfW * (1.50 * crv);
+    stampStroke(cx, cy, halfL, halfW, ang, bend, 0.86 + rng() * 0.14, 0.95, 0.85);
+  }
+
+  // Clip silhouette to SDF edge/wobble/blur coverage
+  for (let y = minAy; y <= maxAy; y++) {
+    const row = y * W;
+    for (let x = minAx; x <= maxAx; x++) {
+      const i = row + x;
+      const cov = covBuf[i];
+      if (cov < 0.999) {
+        out[i * 4 + 3] *= cov;
+      }
+    }
+  }
+
+  return out;
+}
+
+module.exports = { paint, principalAngle };
+
+
+=== FILE: icons/icon.png (binary, 393 B) ===
+
+=== FILE: index.html ===
+<!DOCTYPE html>
+<html><head><meta charset="utf-8">
+<style>
+html,body{margin:0;padding:0;height:100%}
+body{font-family:sans-serif;font-size:12px;color:#ddd}
+#app{height:100vh;overflow-y:auto;overflow-x:hidden;box-sizing:border-box;padding:10px 12px 40px}
+h3{margin:12px 0 4px;font-size:11px;text-transform:uppercase;letter-spacing:.08em;color:#9fb0c8}
+button{width:100%;margin:4px 0;padding:7px;background:#3a4452;color:#eee;border:1px solid #556;border-radius:4px;cursor:pointer}
+button.primary{background:#5b7a6b;font-weight:bold}
+button.active{background:#4f6d8a;border-color:#8cb4dc}
+.tools{display:flex;gap:4px;margin:6px 0}
+.tools button{margin:0;padding:6px 4px;font-size:11px}
+.pick-row{display:flex;align-items:center;gap:6px;margin:4px 0}
+.pick-row button{flex:1;margin:0}
+#fgSwatch{width:26px;height:26px;border-radius:4px;border:1px solid #889;flex:none;background:#000}
+.row{display:flex;align-items:center;gap:6px;margin:5px 0}
+.row label{width:92px;flex:none}.row input[type=range]{flex:1;min-width:0}
+.row span{width:30px;text-align:right;flex:none;color:#9aa}
+.toggle{display:flex;align-items:center;gap:8px;padding:7px 8px;background:#2f3a34;border-radius:4px;font-weight:bold;margin-bottom:4px}
+.subtoggle{display:flex;align-items:center;gap:8px;padding:5px 8px;background:#2d343e;border-radius:4px;margin-bottom:6px}
+small{color:#889;display:block;margin-top:2px}
+#log{margin-top:10px;color:#e6b673;white-space:pre-wrap;word-break:break-word}
+</style></head>
+<body><div id="app">
+<div class="toggle"><input type="checkbox" id="instant" checked><label for="instant">Instant fill (Lasso &amp; Marquee)</label></div>
+<div class="subtoggle"><input type="checkbox" id="newLayer" checked><label for="newLayer">New layer for each fill</label></div>
+
+<div class="tools">
+  <button id="lasso">Lasso</button>
+  <button id="rectMarquee">Rect Marquee</button>
+  <button id="ellipseMarquee">Ellipse</button>
+</div>
+<div class="pick-row">
+  <div id="fgSwatch" title="Active foreground colour"></div>
+  <button id="eyedropper">Pick Colour (Alt)</button>
+</div>
+
+<h3>Edge</h3>
+<div class="row"><label>Edge smooth</label><input type="range" id="smooth" min="0" max="40" value="10"><span></span></div>
+<div class="row"><label>Edge wobble</label><input type="range" id="wobble" min="0" max="30" value="8"><span></span></div>
+<div class="row"><label>Bristle edge</label><input type="range" id="edge" min="0" max="100" value="60"><span></span></div>
+<div class="row"><label>Lasso blur</label><input type="range" id="blur" min="0" max="40" value="0"><span></span></div>
+
+<h3>Brush</h3>
+<div class="row"><label>Brush width %</label><input type="range" id="brush" min="1" max="25" value="5"><span></span></div>
+<div class="row"><label>Brush spacing %</label><input type="range" id="spacing" min="25" max="200" step="5" value="100"><span></span></div>
+<div class="row"><label>Stroke curve</label><input type="range" id="curve" min="0" max="100" value="25"><span></span></div>
+<div class="row"><label>Auto direction</label><input type="checkbox" id="auto" checked></div>
+<div class="row"><label>Stroke angle</label><input type="range" id="angle" min="0" max="180" value="0"><span></span></div>
+
+<h3>Paint</h3>
+<div class="row"><label>Dry brush</label><input type="range" id="dry" min="0" max="100" value="50"><span></span></div>
+<div class="row"><label>Colour variation</label><input type="range" id="colour" min="0" max="100" value="50"><span></span></div>
+<div class="row"><label>Warm / cool</label><input type="range" id="warmcool" min="0" max="100" value="35"><span></span></div>
+
+<button class="primary" id="fill">Fill current selection</button>
+<small>Works with Lasso, Marquee, clipping masks, and locked transparency. Uncheck "New layer" to stack strokes on the same layer.</small>
+<div id="log"></div>
+</div>
+<script src="index.js"></script>
+</body></html>
+
+
+=== FILE: index.js ===
+const ps = require("photoshop");
+const { app, core, action, constants } = ps;
+const { paint, principalAngle } = require("./engine.js");
+const bp = (d) => action.batchPlay(d, {});
+const px = (v) => ({ _unit: "pixelsUnit", _value: v });
+const $ = (id) => document.getElementById(id);
+const log = (m) => { const el = $("log"); if (el) el.textContent = m; };
+const clamp = (x, a, b) => (x < a ? a : x > b ? b : x);
+
+async function run(d) {
+  const r = await bp(d);
+  const e = r && r.find((x) => x && x._obj === "error");
+  if (e) throw new Error(e.message || "batchPlay error");
+  return r;
+}
+const selectLayer = (l) => run([{ _obj: "select", _target: [{ _ref: "layer", _id: l.id }], makeVisible: false }]);
+const clipLayer = () => run([{ _obj: "groupEvent", _target: [{ _ref: "layer", _enum: "ordinal", _value: "targetEnum" }] }]);
+const mergeDown = () => run([{ _obj: "mergeLayersNew" }]);
+const deselect = () => run([{ _obj: "set", _target: [{ _ref: "channel", _property: "selection" }], to: { _enum: "ordinal", _value: "none" } }]);
+const fillFg = () => run([{ _obj: "fill", using: { _enum: "fillContents", _value: "foregroundColor" }, opacity: { _unit: "percentUnit", _value: 100 }, mode: { _enum: "blendMode", _value: "normal" } }]);
+
+async function hasSel(doc) {
+  try { return !!doc.selection.bounds; } catch (e) {}
+  try { const r = await bp([{ _obj: "get", _target: [{ _property: "selection" }, { _ref: "document", _enum: "ordinal", _value: "targetEnum" }] }]); return !!(r[0] && r[0].selection); }
+  catch (e) { return false; }
+}
+
+// ---------- settings ----------
+const SLIDERS = ["smooth", "wobble", "edge", "blur", "brush", "spacing", "curve", "angle", "dry", "colour", "warmcool"];
+const CHECKS = ["instant", "newLayer", "auto"];
+try {
+  const s = JSON.parse(localStorage.getItem("gouacheLasso") || "{}");
+  SLIDERS.forEach((k) => s[k] != null && $(k) && ($(k).value = s[k]));
+  CHECKS.forEach((k) => s[k] != null && $(k) && ($(k).checked = s[k]));
+} catch (e) {}
+
+const refresh = () => {
+  SLIDERS.forEach((k) => {
+    const el = $(k);
+    if (!el) return;
+    const sp = el.parentElement.querySelector("span");
+    if (sp) sp.textContent = el.value;
+  });
+  if ($("angle") && $("auto")) $("angle").disabled = $("auto").checked;
+  try {
+    const s = {};
+    SLIDERS.forEach((k) => { if ($(k)) s[k] = $(k).value; });
+    CHECKS.forEach((k) => { if ($(k)) s[k] = $(k).checked; });
+    localStorage.setItem("gouacheLasso", JSON.stringify(s));
+  } catch (e) {}
+};
+SLIDERS.forEach((k) => { if ($(k)) $(k).oninput = refresh; });
+CHECKS.forEach((k) => { if ($(k)) $(k).onchange = refresh; });
+refresh();
+
+const opts = () => ({
+  smooth: +$("smooth").value,
+  wobble: +$("wobble").value,
+  edge: +$("edge").value,
+  blur: +$("blur").value,
+  brush: +$("brush").value,
+  spacing: +$("spacing").value,
+  curve: +$("curve").value,
+  angle: +$("angle").value,
+  auto: $("auto").checked,
+  dry: +$("dry").value,
+  colour: +$("colour").value,
+  warmcool: +$("warmcool").value,
+  newLayer: $("newLayer").checked,
+});
+
+function updateSwatch() {
+  try {
+    const sw = $("fgSwatch");
+    if (!sw) return;
+    const c = app.foregroundColor.rgb;
+    sw.style.backgroundColor = "rgb(" + Math.round(c.red) + "," + Math.round(c.green) + "," + Math.round(c.blue) + ")";
+  } catch (e) {}
+}
+updateSwatch();
+
+// ---------- target layer & temp-layer merge ----------
+const targetLayerByDoc = new Map();
+
+function findLayerById(layers, id) {
+  if (!layers || id == null) return null;
+  for (const l of layers) {
+    if (l.id === id) return l;
+    if (l.layers && l.layers.length) {
+      const found = findLayerById(l.layers, id);
+      if (found) return found;
+    }
+  }
+  return null;
+}
+
+function isPaintableLayer(layer) {
+  if (!layer || layer.isBackgroundLayer) return false;
+  if (layer.visible === false) return false;
+  if (layer.allLocked || layer.pixelsLocked) return false;
+  if (constants && constants.LayerKind && layer.kind != null) {
+    if (layer.kind === constants.LayerKind.NORMAL) return true;
+  }
+  const k = String(layer.kind || "").toLowerCase();
+  return k === "pixel" || k === "normal";
+}
+
+async function ensureClipped(layer) {
+  if (!layer.grouped) {
+    try { await clipLayer(); } catch (e) {}
+  }
+}
+
+async function resolvePaintPlan(doc, o) {
+  const active = doc.activeLayers && doc.activeLayers[0];
+
+  if (o.newLayer) {
+    const shouldClip = Boolean(active && (active.grouped || active.transparentPixelsLocked));
+    const layer = await doc.createLayer({ name: "Gouache Fill" });
+    if (shouldClip) await ensureClipped(layer);
+    targetLayerByDoc.set(doc.id, layer.id);
+    return { mode: "new", paintLayer: layer, targetLayer: layer };
+  }
+
+  let target = null;
+  if (isPaintableLayer(active)) {
+    target = active;
+  } else {
+    const remembered = findLayerById(doc.layers, targetLayerByDoc.get(doc.id));
+    if (isPaintableLayer(remembered)) {
+      target = remembered;
+    }
+  }
+
+  if (!target) {
+    const shouldClip = Boolean(active && (active.grouped || active.transparentPixelsLocked));
+    const layer = await doc.createLayer({ name: "Gouache Fill" });
+    if (shouldClip) await ensureClipped(layer);
+    targetLayerByDoc.set(doc.id, layer.id);
+    return { mode: "new", paintLayer: layer, targetLayer: layer };
+  }
+
+  if (!active || active.id !== target.id) {
+    await selectLayer(target);
+  }
+  targetLayerByDoc.set(doc.id, target.id);
+
+  const tempLayer = await doc.createLayer({ name: "Gouache Fill (temp)" });
+  const lockAlpha = Boolean(target.transparentPixelsLocked);
+  if (lockAlpha || target.grouped) {
+    await ensureClipped(tempLayer);
+  }
+
+  return { mode: "merge", paintLayer: tempLayer, targetLayer: target, lockAlpha };
+}
+
+// ---------- texture render + write ----------
+async function renderTexture(doc, o) {
+  const imaging = ps.imaging;
+  if (!imaging || !imaging.getSelection || !imaging.putPixels) throw new Error("this Photoshop has no imaging API (needs 24.2+)");
+  if (!/RGB/i.test(String(doc.mode))) throw new Error("document is not RGB");
+  if (!/eight|8/i.test(String(doc.bitsPerChannel))) throw new Error("document is not 8-bit");
+  const sb = doc.selection.bounds; if (!sb) throw new Error("no selection");
+  const bw = sb.right - sb.left, bh = sb.bottom - sb.top;
+  const edge = o.edge / 100;
+  const bandW = clamp(doc.width * o.brush / 100, 10, Math.max(10, Math.min(bw, bh)));
+  const bristleW = clamp(bandW / 11, 2, 14);
+  const P = Math.ceil(Math.max(bandW * 0.58 * edge, 10) + 20 + o.wobble * 2 + o.blur);
+  const x0 = Math.max(0, Math.floor(sb.left - P)), y0 = Math.max(0, Math.floor(sb.top - P));
+  const x1 = Math.min(doc.width, Math.ceil(sb.right + P)), y1 = Math.min(doc.height, Math.ceil(sb.bottom + P));
+  if ((x1 - x0) * (y1 - y0) > 12e6) throw new Error("selection too large for texture (limit about 12 megapixels)");
+  const res = await imaging.getSelection({ documentID: doc.id, sourceBounds: { left: x0, top: y0, right: x1, bottom: y1 } });
+  const id = res.imageData, W = id.width, H = id.height;
+  const ox = res.sourceBounds ? res.sourceBounds.left : x0, oy = res.sourceBounds ? res.sourceBounds.top : y0;
+  const raw = await id.getData(); if (id.dispose) id.dispose();
+  const comps = Math.max(1, Math.round(raw.length / (W * H)));
+  const mask = new Uint8Array(W * H);
+  for (let i = 0; i < mask.length; i++) mask[i] = raw[i * comps] >= 128 ? 1 : 0;
+  let phi = o.angle * Math.PI / 180;
+  if (o.auto) { const pa = principalAngle(mask, W, H); phi = (pa == null ? 0 : pa) + (Math.random() - 0.5) * 0.12; }
+  const fgc = app.foregroundColor.rgb;
+  const out = paint({
+    mask, W, H, ox, oy,
+    fg: [fgc.red, fgc.green, fgc.blue],
+    bandW, bristleW, edge,
+    dry: o.dry / 100,
+    cv: o.colour / 100,
+    wc: o.warmcool / 100,
+    blur: o.blur,
+    wobble: o.wobble,
+    spacing: o.spacing / 100,
+    curve: o.curve / 100,
+    phi,
+    seed: Math.floor(Math.random() * 1e9),
+  });
+  return { out, W, H, ox, oy, deg: Math.round(((phi * 180 / Math.PI) % 180 + 180) % 180) };
+}
+
+async function putBuffer(doc, layer, t) {
+  const imaging = ps.imaging, profile = doc.colorProfileName || "sRGB IEC61966-2.1";
+  let img, err;
+  for (const extra of [{ hasAlpha: true }, {}]) {
+    try {
+      img = await imaging.createImageDataFromBuffer(
+        t.out,
+        Object.assign({ width: t.W, height: t.H, components: 4, chunky: true, colorSpace: "RGB", colorProfile: profile }, extra)
+      );
+      break;
+    } catch (e) { err = e; }
+  }
+  if (!img) throw err;
+  try {
+    await imaging.putPixels({ layerID: layer.id, imageData: img, replace: true, targetBounds: { left: t.ox, top: t.oy } });
+  } finally {
+    if (img.dispose) img.dispose();
+  }
+}
+
+async function gouache(doc, o, rep) {
+  if (!(await hasSel(doc))) throw new Error("No selection. Draw a shape with the Lasso or Marquee first.");
+  if (o.smooth > 0) {
+    try { await run([{ _obj: "smoothness", sampleRadius: px(o.smooth) }]); } catch (e) { rep.push("Edge smooth skipped: " + e.message); }
+    if (!(await hasSel(doc))) throw new Error("Edge smooth removed the selection (shape too small). Lower it.");
+  }
+
+  const plan = await resolvePaintPlan(doc, o);
+  let degNote = "";
+
+  try {
+    const t = await renderTexture(doc, o);
+    await putBuffer(doc, plan.paintLayer, t);
+    degNote = " at " + t.deg + "\u00B0";
+  } catch (e) {
+    rep.push("Flat fill used instead (" + e.message + ")");
+    await selectLayer(plan.paintLayer);
+    await fillFg();
+  }
+
+  await deselect();
+
+  if (plan.mode === "merge") {
+    try {
+      await mergeDown();
+      const merged = (doc.activeLayers && doc.activeLayers[0]) || plan.targetLayer;
+      if (plan.lockAlpha && !merged.transparentPixelsLocked) {
+        try { merged.transparentPixelsLocked = true; } catch (e) {}
+      }
+      targetLayerByDoc.set(doc.id, merged.id);
+      const flags = [plan.lockAlpha ? "locked transparency" : "", merged.grouped ? "clipped" : ""].filter(Boolean).join(", ");
+      rep.push("Painted" + degNote + " onto \"" + merged.name + "\"" + (flags ? " (" + flags + ")" : "") + ".");
+    } catch (mergeErr) {
+      try { plan.paintLayer.name = "Gouache Fill"; } catch (e) {}
+      targetLayerByDoc.set(doc.id, plan.paintLayer.id);
+      rep.push("Merge failed (" + mergeErr.message + ") — kept paint on \"" + plan.paintLayer.name + "\".");
+    }
+  } else {
+    const flags = plan.paintLayer.grouped ? " (clipped)" : "";
+    rep.push("Painted" + degNote + " on new layer \"" + plan.paintLayer.name + "\"" + flags + ".");
+  }
+}
+
+// ---------- instant fill + tool switching + Alt colour picker ----------
+let busy = false, suppressNotifs = false, timer = null;
+async function doFill() {
+  if (busy) return;
+  busy = true;
+  suppressNotifs = true;
+  const rep = [];
+  try {
+    const doc = app.activeDocument; if (!doc) throw new Error("Open a document first.");
+    log("Painting...");
+    await core.executeAsModal(() => gouache(doc, opts(), rep), { commandName: "Gouache Fill", historyStateInfo: { name: "Gouache Fill", target: doc } });
+  } catch (e) {
+    rep.push("STOPPED: " + e.message);
+  } finally {
+    log(rep.join("\n"));
+    setTimeout(() => { busy = false; suppressNotifs = false; }, 16);
+  }
+}
+$("fill").onclick = doFill;
+
+let lastToolRef = "lassoTool";
+let altPickActive = false;
+
+async function selectTool(toolRef, label) {
+  try {
+    if (toolRef !== "eyedropperTool") lastToolRef = toolRef;
+    await core.executeAsModal(() => run([{ _obj: "select", _target: [{ _ref: toolRef }] }]), { commandName: label });
+    log(label + " ready.");
+  } catch (e) {
+    log("Error: " + e.message);
+  }
+}
+
+async function startAltPick() {
+  if (altPickActive) return;
+  altPickActive = true;
+  const btn = $("eyedropper");
+  if (btn) btn.classList.add("active");
+  try {
+    await core.executeAsModal(() => run([{ _obj: "select", _target: [{ _ref: "eyedropperTool" }] }]), { commandName: "Eyedropper" });
+    log("Eyedropper active — click canvas to pick colour.");
+  } catch (e) {
+    altPickActive = false;
+    if (btn) btn.classList.remove("active");
+  }
+}
+
+async function endAltPick() {
+  if (!altPickActive) return;
+  altPickActive = false;
+  const btn = $("eyedropper");
+  if (btn) btn.classList.remove("active");
+  try {
+    await core.executeAsModal(() => run([{ _obj: "select", _target: [{ _ref: lastToolRef || "lassoTool" }] }]), { commandName: "Restore Tool" });
+    updateSwatch();
+    log("Colour picked. Returned to tool.");
+  } catch (e) {}
+}
+
+$("lasso").onclick = () => { altPickActive = false; selectTool("lassoTool", "Lasso"); };
+$("rectMarquee").onclick = () => { altPickActive = false; selectTool("marqueeRectTool", "Rect Marquee"); };
+$("ellipseMarquee").onclick = () => { altPickActive = false; selectTool("marqueeEllipTool", "Ellipse Marquee"); };
+$("eyedropper").onclick = () => { if (altPickActive) endAltPick(); else startAltPick(); };
+
+window.addEventListener("keydown", (e) => {
+  if (e.key === "Alt" && !e.repeat) { startAltPick(); }
+});
+window.addEventListener("keyup", (e) => {
+  if (e.key === "Alt") { endAltPick(); }
+});
+
+const SELECTION_SHAPES = new Set(["polygon", "lasso", "rectangle", "ellipse", "singleRow", "singleColumn"]);
+const TRACKED_TOOLS = new Set(["lassoTool", "polygonalLassoTool", "magneticLassoTool", "marqueeRectTool", "marqueeEllipTool"]);
+
+action.addNotificationListener([{ event: "set" }, { event: "addTo" }, { event: "select" }], (ev, d) => {
+  if (ev === "select") {
+    const t = d && d._target && d._target[0];
+    if (t && TRACKED_TOOLS.has(t._ref)) lastToolRef = t._ref;
+    return;
+  }
+
+  const t = d && d._target && d._target[0];
+  if (t && t._property === "foregroundColor") {
+    updateSwatch();
+    if (altPickActive) endAltPick();
+    return;
+  }
+
+  if (!$("instant").checked || busy || suppressNotifs) return;
+  if (!t || t._property !== "selection") return;
+  const to = d.to;
+  if (!to || (to._enum === "ordinal" && to._value === "none")) return;
+  const isAll = to._enum === "ordinal" && to._value === "all";
+  if (!isAll && to._obj && !SELECTION_SHAPES.has(to._obj)) {
+    log("Instant fill skipped unsupported selection: " + to._obj);
+    return;
+  }
+  clearTimeout(timer);
+  timer = setTimeout(doFill, 0);
+});
+
+=== FILE: manifest.json ===
+{
+  "id": "com.gouachekit.photoshop",
+  "name": "Gouache Lasso",
+  "version": "2.0.0",
+  "main": "index.html",
+  "manifestVersion": 5,
+  "host": {
+    "app": "PS",
+    "minVersion": "24.0.0"
+  },
+  "entrypoints": [
+    {
+      "type": "panel",
+      "id": "gouachePanel",
+      "label": {
+        "default": "Gouache Lasso"
+      },
+      "minimumSize": {
+        "width": 200,
+        "height": 120
+      },
+      "preferredDockedSize": {
+        "width": 320,
+        "height": 600
+      },
+      "icons": [
+        {
+          "width": 23,
+          "height": 23,
+          "path": "icons/icon.png",
+          "scale": [
+            1,
+            2
+          ],
+          "theme": [
+            "all"
+          ]
+        }
+      ],
+      "maximumSize": {
+        "width": 2000,
+        "height": 4000
+      },
+      "preferredFloatingSize": {
+        "width": 340,
+        "height": 640
+      }
+    }
+  ],
+  "icons": [
+    {
+      "width": 48,
+      "height": 48,
+      "path": "icons/icon.png",
+      "scale": [
+        1,
+        2
+      ],
+      "theme": [
+        "all"
+      ],
+      "species": [
+        "generic"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,231 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <title>Gouache Studio — Photoshop Bridge</title>
+    <style>
+      * {
+        box-sizing: border-box;
+      }
+      html,
+      body {
+        margin: 0;
+        padding: 0;
+        width: 100%;
+        height: 100%;
+        background-color: #141417;
+        color: #eceef2;
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+        overflow: hidden;
+      }
+      .shell {
+        display: flex;
+        flex-direction: column;
+        width: 100%;
+        height: 100%;
+        background-color: #141417;
+      }
+      .ps-bar {
+        display: flex;
+        flex-direction: column;
+        background-color: #1b1c22;
+        border-bottom: 1px solid #2a2c36;
+      }
+      .ps-main-row {
+        display: flex;
+        flex-direction: row;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        min-height: 26px;
+        padding: 2px 5px;
+      }
+      .ps-more-tray {
+        display: none;
+        flex-direction: row;
+        flex-wrap: wrap;
+        align-items: center;
+        padding: 2px 5px 3px 5px;
+        border-top: 1px solid #262832;
+        background-color: #16171c;
+      }
+      .ps-more-tray.is-open {
+        display: flex;
+      }
+      .ps-mini-bar {
+        display: none;
+        flex-direction: row;
+        align-items: center;
+        justify-content: space-between;
+        min-height: 22px;
+        padding: 1px 5px;
+        background-color: #18191f;
+        border-bottom: 1px solid #2a2c36;
+      }
+      .ps-mini-bar.is-visible {
+        display: flex;
+      }
+      .ps-bar.is-collapsed {
+        display: none;
+      }
+      .ps-group {
+        display: flex;
+        flex-direction: row;
+        flex-wrap: wrap;
+        align-items: center;
+      }
+      .ps-btn {
+        appearance: none;
+        border: 1px solid #323542;
+        background-color: #242630;
+        color: #e4e6ed;
+        border-radius: 4px;
+        padding: 2px 6px;
+        margin: 1px 3px 1px 0;
+        font-size: 10px;
+        line-height: 14px;
+        font-weight: 600;
+        cursor: pointer;
+        white-space: nowrap;
+      }
+      .ps-btn-xs {
+        padding: 1px 5px;
+        font-size: 9.5px;
+        line-height: 13px;
+        margin: 1px 3px 1px 0;
+      }
+      .ps-btn:hover {
+        background-color: #2e3140;
+      }
+      .ps-btn-primary {
+        background-color: #4584f3;
+        border-color: #5b96f8;
+        color: #ffffff;
+      }
+      .ps-btn-primary:hover {
+        background-color: #5b96f8;
+      }
+      .ps-btn-active {
+        background-color: #1f5f46;
+        border-color: #34a87a;
+        color: #d7fff0;
+      }
+      .ps-btn-active:hover {
+        background-color: #277556;
+      }
+      .ps-note {
+        font-size: 10px;
+        color: #9ca3b4;
+        margin: 0 4px;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        max-width: 165px;
+      }
+      .webview-wrap {
+        flex: 1 1 auto;
+        width: 100%;
+        height: 100%;
+        position: relative;
+        background-color: #141417;
+      }
+      webview {
+        width: 100%;
+        height: 100%;
+        border: none;
+        display: block;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="shell">
+      <div id="psMiniBar" class="ps-mini-bar">
+        <div class="ps-group">
+          <button id="btnMiniFill" class="ps-btn ps-btn-xs ps-btn-primary" title="Fill active PS Lasso">
+            Fill
+          </button>
+          <button id="btnMiniAutoLasso" class="ps-btn ps-btn-xs" title="Toggle Auto Lasso">
+            Auto Lasso
+          </button>
+          <button id="btnMiniPick" class="ps-btn ps-btn-xs" title="Pick color under PS cursor and auto-return to Lasso (or hold I in PS)">
+            Pick
+          </button>
+          <button id="btnMiniBrush" class="ps-btn ps-btn-xs ps-btn-primary" title="Apply active brush onto last PS stroke">
+            Brush
+          </button>
+          <button id="btnMiniAutoBrush" class="ps-btn ps-btn-xs" title="Toggle Auto Brush">
+            Auto Brush
+          </button>
+        </div>
+        <div class="ps-group">
+          <span id="psMiniFeedback" class="ps-note"></span>
+          <button id="btnExpandBar" class="ps-btn ps-btn-xs" style="margin-right: 0;" title="Expand Photoshop Bridge bar">
+            PS ▾
+          </button>
+        </div>
+      </div>
+
+      <div id="psBar" class="ps-bar">
+        <div class="ps-main-row">
+          <div class="ps-group">
+            <button id="btnFillSelection" class="ps-btn ps-btn-primary" title="Render Gouache, Wash, or Smudge inside the active Photoshop Lasso selection">
+              Fill Lasso
+            </button>
+            <button id="btnAutoLasso" class="ps-btn" title="Automatically render Gouache, Wash, or Smudge when releasing Photoshop Lasso">
+              Auto Lasso: Off
+            </button>
+            <button id="btnPickLasso" class="ps-btn" title="Pick color on PS canvas and snap right back to Lasso (Tip: hold I while using Lasso, or tap I)">
+              Pick (I)
+            </button>
+            <button id="btnApplyBrush" class="ps-btn ps-btn-primary" title="Apply active Gouache, Oil, Fan, Wash, or Smudge brush onto your last Photoshop Brush stroke">
+              Apply Brush
+            </button>
+            <button id="btnAutoBrush" class="ps-btn" title="Automatically apply active Oil or Gouache brush when painting with Photoshop Brush tool">
+              Auto Brush: Off
+            </button>
+            <button id="btnToggleMore" class="ps-btn" title="Show or hide PS layer sync & reload options">
+              Sync ▾
+            </button>
+          </div>
+          <div class="ps-group">
+            <span id="psFeedback" class="ps-note"></span>
+            <button id="btnCollapseBar" class="ps-btn" style="margin-right: 0;" title="Minimize Photoshop Bridge bar">
+              ▴
+            </button>
+          </div>
+        </div>
+        <div id="psMoreTray" class="ps-more-tray">
+          <button id="btnPuppetPs" class="ps-btn" title="Pull active PS selection or layer into Studio Shape Puppet">
+            Puppet
+          </button>
+          <button id="btnStrokePsPath" class="ps-btn" title="Stroke active Photoshop Pen/Work Path using the chosen Photoshop brush">
+            Stroke Pen
+          </button>
+          <button id="btnPullPsPath" class="ps-btn" title="Import active Photoshop Work Path points into Studio Pen Tool">
+            Pull Pen
+          </button>
+          <button id="btnSendLayer" class="ps-btn" title="Send transparent active Gouache layer into Photoshop">
+            Paint → PS
+          </button>
+          <button id="btnSendFlat" class="ps-btn" title="Send flattened painting with paper texture into Photoshop">
+            Flat → PS
+          </button>
+          <button id="btnPullLayer" class="ps-btn" title="Pull active Photoshop layer pixels into Gouache Studio">
+            Pull ← PS
+          </button>
+          <button id="btnMatchSize" class="ps-btn" title="Resize Gouache Studio canvas to match active Photoshop document">
+            Match Size
+          </button>
+          <button id="btnReload" class="ps-btn" style="margin-right: 0;" title="Reload Gouache Studio">
+            Reload
+          </button>
+        </div>
+      </div>
+
+      <div class="webview-wrap">
+        <webview id="studioWebview" src="plugin:web/index.html"></webview>
+      </div>
+    </div>
+    <script src="index.js"></script>
+  </body>
+</html>

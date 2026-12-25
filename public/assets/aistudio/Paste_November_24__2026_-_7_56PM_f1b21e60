@@ -1,0 +1,2795 @@
+import { resolveColourVariation } from './brushDynamics';
+// Gouache texture engine: pure TypeScript, zero platform dependencies.
+// Supports both selection fills and S Pen pressure-modulated strokes (alphaMask + dryMask).
+
+export const clamp = (x: number, a: number, b: number): number =>
+  x < a ? a : x > b ? b : x;
+
+export const sstep = (a: number, b: number, x: number): number => {
+  const t = clamp((x - a) / (b - a), 0, 1);
+  return t * t * (3 - 2 * t);
+};
+
+function createRng(seed: number): () => number {
+  let s = (seed >>> 0) || 1;
+  return () => {
+    s ^= s << 13;
+    s >>>= 0;
+    s ^= s >>> 17;
+    s >>>= 0;
+    s ^= s << 5;
+    s >>>= 0;
+    return s / 4294967296;
+  };
+}
+
+const hash = (a: number, b: number, c: number): number => {
+  let x =
+    Math.imul(a | 0, 374761393) ^
+    Math.imul(b | 0, 668265263) ^
+    Math.imul(c | 0, 1274126177);
+  x = Math.imul(x ^ (x >>> 13), 1274126177);
+  x ^= x >>> 16;
+  return (x >>> 0) / 4294967296;
+};
+
+const vnoise = (x: number, y: number, s: number): number => {
+  const xi = Math.floor(x),
+    yi = Math.floor(y),
+    xf = x - xi,
+    yf = y - yi;
+  const u = xf * xf * (3 - 2 * xf),
+    v = yf * yf * (3 - 2 * yf);
+  const a = hash(xi, yi, s),
+    b = hash(xi + 1, yi, s);
+  const c = hash(xi, yi + 1, s),
+    d = hash(xi + 1, yi + 1, s);
+  return a + (b - a) * u + (c - a) * v + (a - b - c + d) * u * v;
+};
+
+const vnoiseWrap = (x: number, y: number, period: number, s: number): number => {
+  const xi = Math.floor(x),
+    yi = Math.floor(y),
+    xf = x - xi,
+    yf = y - yi;
+  const u = xf * xf * (3 - 2 * xf),
+    v = yf * yf * (3 - 2 * yf);
+  const x0 = ((xi % period) + period) % period;
+  const y0 = ((yi % period) + period) % period;
+  const x1 = (x0 + 1) % period;
+  const y1 = (y0 + 1) % period;
+  const a = hash(x0, y0, s),
+    b = hash(x1, y0, s);
+  const c = hash(x0, y1, s),
+    d = hash(x1, y1, s);
+  return a + (b - a) * u + (c - a) * v + (a - b - c + d) * u * v;
+};
+
+export const TILE = 128;
+export const BASE_TOOTH = new Float32Array(TILE * TILE);
+for (let ty = 0; ty < TILE; ty++) {
+  for (let tx = 0; tx < TILE; tx++) {
+    const fine = vnoiseWrap(tx * 0.625, ty * 0.625, 80, 105);
+    const med = vnoiseWrap(tx * 0.25, ty * 0.25, 32, 209);
+    const coarse = vnoiseWrap(tx * 0.125, ty * 0.125, 16, 313);
+    const rawT = fine * 0.50 + med * 0.34 + coarse * 0.16;
+    BASE_TOOTH[ty * TILE + tx] = clamp((rawT - 0.5) * 1.55 + 0.5, 0, 1);
+  }
+}
+
+export function rgb2hsl(r: number, g: number, b: number): [number, number, number] {
+  r /= 255;
+  g /= 255;
+  b /= 255;
+  const mx = Math.max(r, g, b),
+    mn = Math.min(r, g, b),
+    d = mx - mn,
+    l = (mx + mn) / 2;
+  let h = 0,
+    s = 0;
+  if (d > 0) {
+    s = l > 0.5 ? d / (2 - mx - mn) : d / (mx + mn);
+    h =
+      mx === r
+        ? (g - b) / d + (g < b ? 6 : 0)
+        : mx === g
+          ? (b - r) / d + 2
+          : (r - g) / d + 4;
+    h *= 60;
+  }
+  return [h, s, l];
+}
+
+export function hsl2rgb(h: number, s: number, l: number): [number, number, number] {
+  h = ((h % 360) + 360) % 360;
+  const c = (1 - Math.abs(2 * l - 1)) * s,
+    x = c * (1 - Math.abs(((h / 60) % 2) - 1)),
+    m = l - c / 2;
+  let r = 0,
+    g = 0,
+    b = 0;
+  if (h < 60) {
+    r = c;
+    g = x;
+  } else if (h < 120) {
+    r = x;
+    g = c;
+  } else if (h < 180) {
+    g = c;
+    b = x;
+  } else if (h < 240) {
+    g = x;
+    b = c;
+  } else if (h < 300) {
+    r = x;
+    b = c;
+  } else {
+    r = c;
+    b = x;
+  }
+  return [(r + m) * 255, (g + m) * 255, (b + m) * 255];
+}
+
+// Distance to nearest pixel where m === srcVal (chamfer, 2 passes)
+// Optionally propagates per-pixel scalar maps outward from srcVal === 1 pixels.
+export function chamfer(
+  m: Uint8Array,
+  W: number,
+  H: number,
+  srcVal: number,
+  seedAlpha?: Float32Array | null,
+  seedDry?: Float32Array | null,
+  seedFlowX?: Float32Array | null,
+  seedFlowY?: Float32Array | null
+): Float32Array {
+  const d = new Float32Array(W * H),
+    INF = 1e9,
+    a = 1,
+    b = 1.41421356;
+  for (let i = 0; i < d.length; i++) d[i] = m[i] === srcVal ? 0 : INF;
+
+  for (let y = 0; y < H; y++) {
+    const row = y * W,
+      prev = row - W;
+    for (let x = 0; x < W; x++) {
+      const i = row + x;
+      let v = d[i];
+      if (v === 0) continue;
+      let bestSrc = -1;
+      if (x > 0) {
+        const t = d[i - 1] + a;
+        if (t < v) {
+          v = t;
+          bestSrc = i - 1;
+        }
+        if (y > 0) {
+          const t2 = d[prev + x - 1] + b;
+          if (t2 < v) {
+            v = t2;
+            bestSrc = prev + x - 1;
+          }
+        }
+      }
+      if (y > 0) {
+        const t = d[prev + x] + a;
+        if (t < v) {
+          v = t;
+          bestSrc = prev + x;
+        }
+        if (x < W - 1) {
+          const t2 = d[prev + x + 1] + b;
+          if (t2 < v) {
+            v = t2;
+            bestSrc = prev + x + 1;
+          }
+        }
+      }
+      d[i] = v;
+      if (bestSrc >= 0) {
+        if (seedAlpha) seedAlpha[i] = seedAlpha[bestSrc];
+        if (seedDry) seedDry[i] = seedDry[bestSrc];
+        if (seedFlowX) seedFlowX[i] = seedFlowX[bestSrc];
+        if (seedFlowY) seedFlowY[i] = seedFlowY[bestSrc];
+      }
+    }
+  }
+
+  for (let y = H - 1; y >= 0; y--) {
+    const row = y * W,
+      next = row + W;
+    for (let x = W - 1; x >= 0; x--) {
+      const i = row + x;
+      let v = d[i];
+      if (v === 0) continue;
+      let bestSrc = -1;
+      if (x < W - 1) {
+        const t = d[i + 1] + a;
+        if (t < v) {
+          v = t;
+          bestSrc = i + 1;
+        }
+        if (y < H - 1) {
+          const t2 = d[next + x + 1] + b;
+          if (t2 < v) {
+            v = t2;
+            bestSrc = next + x + 1;
+          }
+        }
+      }
+      if (y < H - 1) {
+        const t = d[next + x] + a;
+        if (t < v) {
+          v = t;
+          bestSrc = next + x;
+        }
+        if (x > 0) {
+          const t2 = d[next + x - 1] + b;
+          if (t2 < v) {
+            v = t2;
+            bestSrc = next + x - 1;
+          }
+        }
+      }
+      d[i] = v;
+      if (bestSrc >= 0) {
+        if (seedAlpha) seedAlpha[i] = seedAlpha[bestSrc];
+        if (seedDry) seedDry[i] = seedDry[bestSrc];
+        if (seedFlowX) seedFlowX[i] = seedFlowX[bestSrc];
+        if (seedFlowY) seedFlowY[i] = seedFlowY[bestSrc];
+      }
+    }
+  }
+  return d;
+}
+
+// Replicates Photoshop Selection > Smooth (sampleRadius px) via separable 2-pass blur & threshold
+export function smoothBinaryMask(mask: Uint8Array, W: number, H: number, radius: number): Uint8Array {
+  const r = Math.round(clamp(radius, 0, 40));
+  if (r <= 0) return mask;
+  const N = W * H;
+  const tmp = new Float32Array(N);
+  const out = new Float32Array(N);
+  const win = 2 * r + 1;
+
+  for (let y = 0; y < H; y++) {
+    const row = y * W;
+    let sum = 0;
+    for (let k = -r; k <= r; k++) {
+      sum += mask[row + clamp(k, 0, W - 1)];
+    }
+    tmp[row] = sum / win;
+    for (let x = 1; x < W; x++) {
+      const addX = clamp(x + r, 0, W - 1);
+      const subX = clamp(x - r - 1, 0, W - 1);
+      sum += mask[row + addX] - mask[row + subX];
+      tmp[row + x] = sum / win;
+    }
+  }
+
+  for (let x = 0; x < W; x++) {
+    let sum = 0;
+    for (let k = -r; k <= r; k++) {
+      sum += tmp[clamp(k, 0, H - 1) * W + x];
+    }
+    out[x] = sum / win;
+    for (let y = 1; y < H; y++) {
+      const addY = clamp(y + r, 0, H - 1);
+      const subY = clamp(y - r - 1, 0, H - 1);
+      sum += tmp[addY * W + x] - tmp[subY * W + x];
+      out[y * W + x] = sum / win;
+    }
+  }
+
+  const res = new Uint8Array(N);
+  for (let i = 0; i < N; i++) {
+    res[i] = out[i] >= 0.5 ? 1 : 0;
+  }
+  return res;
+}
+
+// Long axis of the shape (radians), or null if roughly round
+export function principalAngle(mask: Uint8Array, W: number, H: number): number | null {
+  let n = 0,
+    sx = 0,
+    sy = 0,
+    sxx = 0,
+    syy = 0,
+    sxy = 0;
+  for (let y = 0; y < H; y++) {
+    const row = y * W;
+    for (let x = 0; x < W; x++) {
+      if (mask[row + x]) {
+        n++;
+        sx += x;
+        sy += y;
+        sxx += x * x;
+        syy += y * y;
+        sxy += x * y;
+      }
+    }
+  }
+  if (!n) return null;
+  const mx = sx / n,
+    my = sy / n;
+  const cxx = sxx / n - mx * mx,
+    cyy = syy / n - my * my,
+    cxy = sxy / n - mx * my;
+  const tr = cxx + cyy,
+    det = cxx * cyy - cxy * cxy;
+  const disc = Math.sqrt(Math.max(0, (tr * tr) / 4 - det));
+  const l1 = tr / 2 + disc,
+    l2 = tr / 2 - disc;
+  return l1 / (l2 + 1e-6) > 1.3 ? 0.5 * Math.atan2(2 * cxy, cxx - cyy) : null;
+}
+
+export interface PaintParams {
+  mask: Uint8Array;
+  alphaMask?: Float32Array | null;
+  dryMask?: Float32Array | null;
+  W: number;
+  H: number;
+  ox: number;
+  oy: number;
+  fg: [number, number, number];
+  bandW: number;
+  bristleW: number;
+  edge: number;
+  dry: number;
+  cv: number;
+  wc?: number;
+  blur?: number;
+  wobble?: number;
+  spacing?: number;
+  curve?: number;
+  opacity?: number;
+  phi: number;
+  seed: number;
+  oilWet?: boolean;
+  wetLightAngle?: number;
+  proMode?: boolean;
+  /** Shared per-bristle colour variation slider (0..1). Applies to every tool. */
+  bristleVar?: number;
+  /** Shared per-stroke colour variation slider (0..1). Applies to every tool. */
+  strokeVar?: number;
+}
+
+export function computeUnifiedWetLight(wetLightAngleDeg = 0): {
+  lx: number;
+  ly: number;
+  lz: number;
+  hx: number;
+  hy: number;
+  hz: number;
+} {
+  const rad = ((Number.isFinite(wetLightAngleDeg) ? wetLightAngleDeg : 0) * Math.PI) / 180;
+  const horiz = 0.72;
+  const lx = Math.sin(rad) * horiz;
+  const ly = -Math.cos(rad) * horiz;
+  const lz = Math.sqrt(Math.max(0.05, 1 - horiz * horiz));
+  const hx0 = lx;
+  const hy0 = ly;
+  const hz0 = lz + 1;
+  const invH = 1 / Math.hypot(hx0, hy0, hz0);
+  return {
+    lx,
+    ly,
+    lz,
+    hx: hx0 * invH,
+    hy: hy0 * invH,
+    hz: hz0 * invH,
+  };
+}
+
+export function paint(p: PaintParams): Uint8Array {
+  const {
+    mask,
+    alphaMask = null,
+    dryMask = null,
+    W,
+    H,
+    ox,
+    oy,
+    fg,
+    bandW,
+    bristleW,
+    edge,
+    dry,
+    cv,
+    wc = 0,
+    blur = 0,
+    wobble = 0,
+    spacing = 1,
+    curve = 0.25,
+    opacity = 1,
+    phi,
+    seed,
+    oilWet = false,
+    wetLightAngle = 0,
+    proMode = false,
+  } = p;
+
+  if (proMode) {
+    return proLassoPaint(p);
+  }
+
+  // Unified colour variation: stroke-to-stroke vs bristle-to-bristle.
+  // Equals `cv` for both at default slider positions (existing look preserved).
+  const { stroke: cvS, bristle: cvB } = resolveColourVariation(cv, p.bristleVar, p.strokeVar);
+
+  const rng = createRng(seed);
+  const c0 = Math.cos(phi),
+    s0 = Math.sin(phi);
+  const sp = clamp(spacing, 0.25, 2.5);
+  const crv = clamp(curve, 0, 1);
+  const baseDryN = clamp(dry, 0, 1);
+  const masterOp = clamp(opacity, 0, 1);
+
+  const N = W * H;
+  const seedA = alphaMask ? new Float32Array(alphaMask) : null;
+  const seedD = dryMask ? new Float32Array(dryMask) : null;
+  const sd = chamfer(mask, W, H, 0);
+  {
+    const dOut = chamfer(mask, W, H, 1, seedA, seedD);
+    for (let i = 0; i < N; i++) {
+      sd[i] = mask[i] ? sd[i] - 0.5 : -(dOut[i] - 0.5);
+    }
+  }
+
+  const fingerMax = bandW * 0.58 * edge;
+  const wobPad = wobble * 1.25;
+  const blurPad = blur * 0.7;
+  const nearD = Math.max(fingerMax + 14, bandW * 0.78) + wobPad + blurPad;
+  const outer = Math.max(fingerMax, 10) + wobPad + blurPad + 8;
+
+  const covBuf = new Float32Array(N);
+  const heightBuf = oilWet ? new Float32Array(N) : null;
+  const out = new Uint8Array(N * 4);
+  if (masterOp <= 0.002) return out;
+
+  const hasBlur = blur > 0.5,
+    blurSpan = blur * 0.65;
+  const hasWobble = wobble > 0;
+  const invBristleW = 1 / bristleW;
+  let minAx = W,
+    minAy = H,
+    maxAx = -1,
+    maxAy = -1;
+
+  for (let y = 0; y < H; y++) {
+    const Y = oy + y,
+      row = y * W;
+    for (let x = 0; x < W; x++) {
+      const i = row + x,
+        s = sd[i];
+      if (s < -outer) continue;
+      let cov = 1;
+      if (s < nearD) {
+        const X = ox + x,
+          u = X * c0 + Y * s0,
+          v = -X * s0 + Y * c0;
+        const b = Math.floor(v * invBristleW),
+          b2 = b >> 1,
+          b3 = b >> 2;
+        const xm = x > 1 ? x - 2 : 0,
+          xp = x < W - 2 ? x + 2 : W - 1;
+        const ym = y > 1 ? y - 2 : 0,
+          yp = y < H - 2 ? y + 2 : H - 1;
+        const nx = sd[row + xp] - sd[row + xm],
+          ny = sd[yp * W + x] - sd[ym * W + x];
+        const dd = nx * c0 + ny * s0;
+        const e = (dd * dd) / (nx * nx + ny * ny + 1e-6);
+        const fn = vnoise(X * 0.12, Y * 0.12, seed + 6) - 0.5;
+        const fb = 0.42 * hash(b2, 21, seed) + 0.58 * hash(b3, 22, seed);
+        const side = ((hash(b2, 23, seed) - 0.5) * 4.5 + fn * 7) * edge;
+        const end = (fb - 0.44) * 1.9 * fingerMax + fn * 6 * edge;
+        const wob = hasWobble
+          ? wobble *
+            (0.45 * Math.sin(u * 0.05 + v * 0.02 + seed) +
+              0.75 * (vnoise(X * 0.045, Y * 0.045, seed + 17) - 0.5))
+          : 0;
+        const sEdge = s + wob + side * (1 - e) + end * e;
+        cov = hasBlur ? sstep(-blurSpan, blurSpan, sEdge) : clamp(0.5 + sEdge, 0, 1);
+      }
+      if (seedA) cov *= seedA[i];
+      if (cov > 0.002) {
+        covBuf[i] = cov;
+        if (x < minAx) minAx = x;
+        if (x > maxAx) maxAx = x;
+        if (y < minAy) minAy = y;
+        if (y > maxAy) maxAy = y;
+      }
+    }
+  }
+
+  if (maxAx < minAx) return out;
+
+  const toothOffX = (seed >>> 0) & 127;
+  const toothOffY = (seed >>> 7) & 127;
+
+  const [H0, S0, L0] = rgb2hsl(fg[0], fg[1], fg[2]);
+  const pickStrokeColors = (accentBoost: number) => {
+    const t = rng() + rng() - 1;
+    const hh = rng() * 2 - 1;
+    const ss = rng() * 2 - 1;
+    // Stroke-level drift (whole stroke shifts) uses the shared Stroke slider...
+    const hueSpan = (28 + 18 * accentBoost) * cvS;
+    const strokeL = clamp(L0 + cvS * (0.16 + 0.06 * accentBoost) * t, 0.02, 0.98);
+    let [r, g, b] = hsl2rgb(H0 + hueSpan * hh, clamp(S0 + cvS * 0.18 * ss, 0, 1), strokeL);
+
+    // ...while the second pigment (blended across the bristles) uses the Bristle slider.
+    const hueSpanB = (28 + 18 * accentBoost) * cvB;
+    let [r2, g2, b2] = hsl2rgb(
+      H0 + hueSpanB * 1.15 * (rng() * 2 - 1),
+      clamp(S0 + cvB * 0.2 * (rng() * 2 - 1), 0, 1),
+      clamp(strokeL + cvB * 0.13 * (rng() * 2 - 1), 0.02, 0.98)
+    );
+
+    const gapSign = rng() > 0.5 ? 1 : -1;
+    const gapL = clamp(L0 + (rng() - 0.55) * 0.25, 0.02, 0.98);
+    let [gr, gg, gb] = hsl2rgb(
+      H0 + gapSign * (18 + 16 * rng()) * (0.4 + cvB),
+      clamp(S0 * 0.95, 0, 1),
+      gapL
+    );
+
+    if (wc > 0) {
+      const tempRand = rng() * 2 - 1;
+      const strokeGreyHue = tempRand >= 0 ? 32 : 212;
+      const [tr, tg, tb] = hsl2rgb(strokeGreyHue, 0.2, strokeL);
+      const leanAmt = wc * Math.abs(tempRand) * 0.72;
+      r += (tr - r) * leanAmt;
+      g += (tg - g) * leanAmt;
+      b += (tb - b) * leanAmt;
+      r2 += (tr - r2) * leanAmt * 0.75;
+      g2 += (tg - g2) * leanAmt * 0.75;
+      b2 += (tb - b2) * leanAmt * 0.75;
+
+      const gapGreyHue = tempRand >= 0 ? 212 : 32;
+      const [ogr, ogg, ogb] = hsl2rgb(gapGreyHue, 0.22, gapL);
+      const gapLean = wc * (0.35 + 0.45 * rng());
+      gr += (ogr - gr) * gapLean;
+      gg += (ogg - gg) * gapLean;
+      gb += (ogb - gb) * gapLean;
+    }
+    return { r, g, b, r2, g2, b2, gr, gg, gb };
+  };
+
+  // Continuous under-wash when local/base dryness < 0.32
+  if (seedD || baseDryN < 0.32) {
+    const baseCol = pickStrokeColors(0);
+    const spPenalty = Math.max(0, sp - 1) * 0.16;
+    for (let y = minAy; y <= maxAy; y++) {
+      const row = y * W;
+      const ty = ((oy + y + toothOffY) & 127) * TILE;
+      for (let x = minAx; x <= maxAx; x++) {
+        const i = row + x;
+        if (covBuf[i] <= 0) continue;
+        const pxDry = seedD ? clamp(seedD[i], 0, 1) : baseDryN;
+        if (pxDry >= 0.32) continue;
+        const baseWet = sstep(0.32, 0.0, pxDry);
+        if (baseWet <= 0.01) continue;
+        const tooth = BASE_TOOTH[ty + ((ox + x + toothOffX) & 127)];
+        const washLo = pxDry > 0.05 ? sstep(0.05, 0.32, pxDry) * 0.6 : 0;
+        const washGate = washLo > 0 ? sstep(washLo, washLo + 0.34, tooth) : 1;
+        if (washGate <= 0.01) continue;
+        const baseAlpha = clamp((0.95 - spPenalty) * baseWet, 0.02, 0.96);
+        const mix = tooth * 0.55 * (0.35 + cvB);
+        const o4 = i * 4;
+        out[o4] = baseCol.gr + (baseCol.r - baseCol.gr) * mix;
+        out[o4 + 1] = baseCol.gg + (baseCol.g - baseCol.gg) * mix;
+        out[o4 + 2] = baseCol.gb + (baseCol.b - baseCol.gb) * mix;
+        out[o4 + 3] = baseAlpha * washGate * (0.68 + 0.32 * tooth) * 255;
+        if (heightBuf) {
+          heightBuf[i] = 0.12 + tooth * 0.14;
+        }
+      }
+    }
+  }
+
+  const PROF_N = 64;
+  const bristleProf = new Float32Array(PROF_N);
+  const tipStartProf = new Float32Array(PROF_N);
+  const tipEndProf = new Float32Array(PROF_N);
+  const profR = new Float32Array(PROF_N);
+  const profG = new Float32Array(PROF_N);
+  const profB = new Float32Array(PROF_N);
+  const hasWc = wc > 0;
+
+  const stampStroke = (
+    cx: number,
+    cy: number,
+    halfL: number,
+    halfW: number,
+    angle: number,
+    bend: number,
+    sOp: number,
+    dryBias: number,
+    accentBoost: number,
+    localDry: number
+  ) => {
+    const cs = Math.cos(angle),
+      sn = Math.sin(angle);
+    const col = pickStrokeColors(accentBoost);
+    const flipDir = rng() > 0.5 ? 1 : -1;
+
+    const wetFuse = localDry < 0.35 ? sstep(0.35, 0.0, localDry) : 0;
+    const splitGate = localDry > 0.12 ? sstep(0.12, 0.85, localDry) : 0;
+    const toothGain = 0.07 + 0.22 * localDry;
+    const hasDry = localDry > 0.02 || Boolean(seedD);
+
+    let bundle = 0.5 + 0.5 * rng();
+    const edgeFactor = 0.35 + 0.65 * edge;
+    for (let k = 0; k < PROF_N; k++) {
+      const uNorm = k / (PROF_N - 1);
+      const edgeDist = Math.min(uNorm, 1 - uNorm) * 2;
+      const edgeSoft = edgeDist < 0.1 ? edgeDist / 0.1 : 1;
+      if (k % 3 === 0) {
+        if (splitGate > 0 && rng() < splitGate * 0.56) {
+          bundle = rng() * 0.22;
+        } else {
+          bundle = 0.24 + 0.76 * rng();
+        }
+      }
+      const hair = 0.36 + 0.64 * rng();
+      const ridge = edgeDist < 0.16 ? 1.1 : 1.0;
+      let rawBristle = bundle * hair;
+      if (wetFuse > 0) {
+        rawBristle = rawBristle + (1 - rawBristle) * wetFuse * 0.65;
+      }
+      let normB = clamp(
+        (1 - edgeFactor * 0.45 + rawBristle * edgeFactor * 0.85) * edgeSoft * ridge,
+        0,
+        1
+      );
+      if (splitGate > 0) {
+        const drySharp = Math.pow(normB, 1 + 0.55 * splitGate);
+        normB = normB + (drySharp - normB) * splitGate;
+      }
+      bristleProf[k] = normB;
+
+      tipStartProf[k] =
+        0.01 + (0.04 + 0.16 * edge) * (0.4 * bundle + 0.6 * rng()) + 0.1 * splitGate * rng();
+      tipEndProf[k] =
+        0.96 - (0.08 + 0.34 * edge) * (0.45 * (1 - bundle) + 0.55 * rng()) - 0.12 * splitGate * rng();
+
+      const pmix = clamp(0.45 + (rng() - 0.5) * 0.88 + (edgeDist < 0.14 ? 0.18 : 0), 0, 1);
+      const td = hasWc ? (rng() * 2 - 1) * wc * 14 : 0;
+      profR[k] = clamp(col.r + (col.r2 - col.r) * pmix + td, 0, 255);
+      profG[k] = clamp(col.g + (col.g2 - col.g) * pmix + td * 0.15, 0, 255);
+      profB[k] = clamp(col.b + (col.b2 - col.b) * pmix - td, 0, 255);
+    }
+
+    const rHalfX = Math.abs(halfL * cs) + Math.abs(halfW * sn) + Math.abs(bend) + 2;
+    const rHalfY = Math.abs(halfL * sn) + Math.abs(halfW * cs) + Math.abs(bend) + 2;
+    const x0 = Math.max(minAx, Math.floor(cx - rHalfX));
+    const x1 = Math.min(maxAx, Math.ceil(cx + rHalfX));
+    const y0 = Math.max(minAy, Math.floor(cy - rHalfY));
+    const y1 = Math.min(maxAy, Math.ceil(cy + rHalfY));
+    if (x0 > x1 || y0 > y1) return;
+
+    const invHalfL = 1 / halfL,
+      invHalfW = 1 / (2 * halfW);
+    const hasBend = bend !== 0;
+    const vPad = halfW + Math.abs(bend) + 1;
+
+    const staticThresh = Math.pow(localDry, 0.85) * dryBias;
+    const staticRampLo = clamp(staticThresh * 0.92 - 0.14, -0.2, 0.95);
+    const staticRampHi = staticRampLo + clamp(0.34 - 0.2 * localDry, 0.1, 0.34);
+
+    let lastEffDry = -1;
+    let cachedRLo = staticRampLo;
+    let cachedRHi = staticRampHi;
+
+    for (let y = y0; y <= y1; y++) {
+      const dy = y - cy;
+      let tLo = 0,
+        tHi = x1 - x0;
+      const uC = dy * sn,
+        vC = dy * cs;
+
+      if (Math.abs(cs) > 1e-5) {
+        const t1 = (-halfL - uC) / cs,
+          t2 = (halfL - uC) / cs;
+        tLo = Math.max(tLo, Math.min(t1, t2) - x0 + cx);
+        tHi = Math.min(tHi, Math.max(t1, t2) - x0 + cx);
+      } else if (Math.abs(uC) >= halfL) {
+        continue;
+      }
+
+      if (Math.abs(sn) > 1e-5) {
+        const s1 = (vC - vPad) / sn,
+          s2 = (vC + vPad) / sn;
+        tLo = Math.max(tLo, Math.min(s1, s2) - x0 + cx);
+        tHi = Math.min(tHi, Math.max(s1, s2) - x0 + cx);
+      } else if (Math.abs(vC) >= vPad) {
+        continue;
+      }
+
+      const xs = x0 + Math.max(0, Math.floor(tLo));
+      const xe = x0 + Math.min(x1 - x0, Math.ceil(tHi));
+      if (xs > xe) continue;
+
+      const dxS = xs - cx;
+      let u = dxS * cs + uC;
+      let v = -dxS * sn + vC;
+      const row = y * W;
+      const ty = ((oy + y + toothOffY) & 127) * TILE;
+
+      for (let x = xs; x <= xe; x++, u += cs, v -= sn) {
+        const i = row + x;
+        if (covBuf[i] <= 0) continue;
+
+        const uNorm = u * invHalfL;
+        if (uNorm <= -1 || uNorm >= 1) continue;
+
+        const vCurve = hasBend ? v + bend * (uNorm * uNorm - 0.35) : v;
+        const vNorm = vCurve * invHalfW + 0.5;
+        if (vNorm <= 0 || vNorm >= 1) continue;
+
+        const pk = (vNorm * (PROF_N - 1)) | 0;
+        const brist = bristleProf[pk];
+        if (brist <= 0.04) continue;
+
+        const uProg = flipDir > 0 ? (uNorm + 1) * 0.5 : (1 - uNorm) * 0.5;
+        const tStart = tipStartProf[pk],
+          tEnd = tipEndProf[pk];
+        if (uProg <= tStart - 0.05 || uProg >= tEnd + 0.14) continue;
+
+        let endMask = 1;
+        if (uProg < tStart) endMask = (uProg - (tStart - 0.05)) / 0.05;
+        else if (uProg > tEnd) endMask = (tEnd + 0.14 - uProg) / 0.14;
+
+        const tooth = BASE_TOOTH[ty + ((ox + x + toothOffX) & 127)];
+        let sa = brist * endMask;
+
+        if (hasDry) {
+          let effDry = localDry;
+          let rLo = staticRampLo;
+          let rHi = staticRampHi;
+          if (seedD) {
+            effDry = clamp(seedD[i], 0, 1);
+            if (effDry !== lastEffDry) {
+              lastEffDry = effDry;
+              const thr = Math.pow(effDry, 0.85) * dryBias;
+              cachedRLo = clamp(thr * 0.92 - 0.14, -0.2, 0.95);
+              cachedRHi = cachedRLo + clamp(0.34 - 0.2 * effDry, 0.1, 0.34);
+            }
+            rLo = cachedRLo;
+            rHi = cachedRHi;
+          }
+          if (effDry > 0.02) {
+            const toothVal = tooth * 0.68 + brist * 0.32 - 0.16 * uProg * effDry;
+            const toothMask = sstep(rLo, rHi, toothVal);
+            if (toothMask <= 0.01) continue;
+            sa *= toothMask;
+          }
+        }
+
+        sa *= sOp;
+        if (sa <= 0.02) continue;
+
+        const tShade = 1 + (tooth - 0.5) * toothGain;
+        const sr = clamp(profR[pk] * tShade, 0, 255);
+        const sg = clamp(profG[pk] * tShade, 0, 255);
+        const sb = clamp(profB[pk] * tShade, 0, 255);
+
+        const o4 = i * 4;
+        const da = out[o4 + 3] / 255;
+        if (da >= 0.99 || sa >= 0.98) {
+          out[o4] += (sr - out[o4]) * sa;
+          out[o4 + 1] += (sg - out[o4 + 1]) * sa;
+          out[o4 + 2] += (sb - out[o4 + 2]) * sa;
+          if (da < 1) out[o4 + 3] = (sa + da * (1 - sa)) * 255;
+        } else {
+          const outA = sa + da * (1 - sa);
+          const invOut = 1 / outA;
+          const dRem = da * (1 - sa);
+          out[o4] = (sr * sa + out[o4] * dRem) * invOut;
+          out[o4 + 1] = (sg * sa + out[o4 + 1] * dRem) * invOut;
+          out[o4 + 2] = (sb * sa + out[o4 + 2] * dRem) * invOut;
+          out[o4 + 3] = outA * 255;
+        }
+
+        if (heightBuf) {
+          const vIdx = vNorm * (PROF_N - 1);
+          const k0 = vIdx | 0;
+          const k1 = k0 < PROF_N - 1 ? k0 + 1 : k0;
+          const kf = vIdx - k0;
+          const smoothB = bristleProf[k0] + (bristleProf[k1] - bristleProf[k0]) * kf;
+          const fineHair = vnoise(v * 0.85 + u * 0.025, u * 0.045, seed + 193);
+          const hStroke =
+            (0.26 + 0.44 * smoothB + 0.18 * fineHair + 0.12 * tooth) *
+            endMask *
+            (0.45 + 0.55 * sa);
+          heightBuf[i] = Math.max(heightBuf[i] * 0.52 + hStroke * 0.72, hStroke);
+        }
+      }
+    }
+  };
+
+  // Pre-filter valid grid cells inside active region
+  const activeW = maxAx - minAx + 1,
+    activeH = maxAy - minAy + 1;
+  const cell = Math.max(10, bandW * 1.15 * sp);
+  const cols = Math.max(1, Math.ceil(activeW / cell));
+  const rows = Math.max(1, Math.ceil(activeH / cell));
+  const maxGrid = 620;
+  const stepScale = cols * rows > maxGrid ? Math.sqrt((cols * rows) / maxGrid) : 1;
+  const effCell = cell * stepScale;
+  const eCols = Math.max(1, Math.ceil(activeW / effCell));
+  const eRows = Math.max(1, Math.ceil(activeH / effCell));
+
+  const valid: number[] = [];
+  for (let gy = 0; gy < eRows; gy++) {
+    const baseY = minAy + gy * effCell;
+    const midY = clamp((baseY + 0.5 * effCell) | 0, 0, H - 1) * W;
+    for (let gx = 0; gx < eCols; gx++) {
+      const baseX = minAx + gx * effCell;
+      const midX = clamp((baseX + 0.5 * effCell) | 0, 0, W - 1);
+      if (sd[midY + midX] >= -bandW * 0.65) {
+        valid.push(gy * eCols + gx);
+      }
+    }
+  }
+
+  for (let i = valid.length - 1; i > 0; i--) {
+    const j = (rng() * (i + 1)) | 0;
+    const tmp = valid[i];
+    valid[i] = valid[j];
+    valid[j] = tmp;
+  }
+
+  // Pass 1: Primary strokes (respecting local dryness from S Pen pressure if present)
+  for (let idx = 0; idx < valid.length; idx++) {
+    const gIdx = valid[idx];
+    const gy = (gIdx / eCols) | 0,
+      gx = gIdx - gy * eCols;
+    const cx = minAx + (gx + 0.15 + rng() * 0.7) * effCell;
+    const cy = minAy + (gy + 0.15 + rng() * 0.7) * effCell;
+    const ci = clamp(cy | 0, 0, H - 1) * W + clamp(cx | 0, 0, W - 1);
+    const localDry = seedD ? clamp(seedD[ci], 0, 1) : baseDryN;
+    const passScale = localDry > 0.45 ? 1 - 0.58 * sstep(0.45, 1.0, localDry) : 1;
+    if (idx > 0 && rng() > passScale) continue;
+
+    const halfW = Math.max(5, bandW * (0.85 + rng() * 0.7) * 0.5);
+    const halfL = Math.max(12, bandW * (1.8 + rng() * 2.1) * 0.5);
+    const ang = phi + (rng() * 2 - 1) * (0.28 * crv);
+    const bend = (rng() * 2 - 1) * halfW * (1.25 * crv);
+    stampStroke(cx, cy, halfL, halfW, ang, bend, 0.8 + rng() * 0.18, 0.72, 0.2, localDry);
+  }
+
+  // Pass 2: Expressive secondary strokes
+  if (valid.length > 0) {
+    const baseAccentCount = clamp(Math.round((valid.length * 0.5) / Math.sqrt(sp)), 6, 260);
+    for (let k = 0; k < baseAccentCount; k++) {
+      const gIdx = valid[(rng() * valid.length) | 0];
+      const gy = (gIdx / eCols) | 0,
+        gx = gIdx - gy * eCols;
+      const cx = minAx + (gx + rng()) * effCell;
+      const cy = minAy + (gy + rng()) * effCell;
+      const ci = clamp(cy | 0, 0, H - 1) * W + clamp(cx | 0, 0, W - 1);
+      const localDry = seedD ? clamp(seedD[ci], 0, 1) : baseDryN;
+      const accentScale = localDry > 0.35 ? 1 - 0.72 * sstep(0.35, 1.0, localDry) : 1;
+      if (rng() > accentScale) continue;
+
+      const halfW = Math.max(4, bandW * (0.45 + rng() * 0.5) * 0.5);
+      const halfL = Math.max(10, bandW * (1.05 + rng() * 1.55) * 0.5);
+      const ang = phi + (rng() * 2 - 1) * (0.44 * crv);
+      const bend = (rng() * 2 - 1) * halfW * (1.5 * crv);
+      stampStroke(cx, cy, halfL, halfW, ang, bend, 0.86 + rng() * 0.14, 0.98, 0.85, localDry);
+    }
+  }
+
+  // Clip silhouette to SDF edge/wobble/blur coverage * soft brush alpha * master opacity
+  const needOp = masterOp < 0.999;
+  for (let y = minAy; y <= maxAy; y++) {
+    const row = y * W;
+    for (let x = minAx; x <= maxAx; x++) {
+      const i = row + x;
+      const cov = covBuf[i];
+      if (cov < 0.999 || needOp) {
+        out[i * 4 + 3] = Math.round(out[i * 4 + 3] * cov * masterOp);
+      }
+    }
+  }
+
+  // Organic Oil Wet Look: blotchy wet-binder sheen pools, subtle bristle tracks & canvas-tooth micro-sparkles
+  if (heightBuf) {
+    const lipSpan = clamp(bandW * 0.065, 1.5, 3.2);
+    for (let y = minAy; y <= maxAy; y++) {
+      const row = y * W;
+      const gy = oy + y;
+      const ty = ((gy + toothOffY) & 127) * TILE;
+      for (let x = minAx; x <= maxAx; x++) {
+        const i = row + x;
+        const a = out[i * 4 + 3];
+        if (a <= 4) {
+          heightBuf[i] = 0;
+          continue;
+        }
+        const gx = ox + x;
+        const bevel = sstep(-1.0, lipSpan, sd[i]);
+        const tooth = BASE_TOOTH[ty + ((gx + toothOffX) & 127)];
+        const fineGrain = (snoise(gx * 0.46, gy * 0.46, seed + 401) - 0.5) * 0.18;
+        heightBuf[i] = Math.max(
+          0,
+          (0.18 + heightBuf[i] * 0.64 + tooth * 0.24 + fineGrain) * bevel * (a / 255)
+        );
+      }
+    }
+
+    // Unified studio light controlled by wetLightAngle (0° = Top-Lit)
+    const { lx, ly, lz, hx, hy, hz } = computeUnifiedWetLight(wetLightAngle);
+    const relief = clamp(2.1 + bandW * 0.018, 2.1, 3.6);
+
+    for (let y = minAy; y <= maxAy; y++) {
+      const row = y * W;
+      const gy = oy + y;
+      const ty = ((gy + toothOffY) & 127) * TILE;
+      const yU = y > 0 ? (y - 1) * W : row;
+      const yD = y < H - 1 ? (y + 1) * W : row;
+      for (let x = minAx; x <= maxAx; x++) {
+        const i = row + x;
+        const o4 = i * 4;
+        if (out[o4 + 3] <= 8) continue;
+
+        const gx = ox + x;
+        const hC = heightBuf[i];
+        const hL = x > 0 ? heightBuf[i - 1] : hC * 0.5;
+        const hR = x < W - 1 ? heightBuf[i + 1] : hC * 0.5;
+        const hU = heightBuf[yU + x];
+        const hD = heightBuf[yD + x];
+
+        const nx = (hL - hR) * relief;
+        const ny = (hU - hD) * relief;
+        const invLen = 1 / Math.sqrt(nx * nx + ny * ny + 1);
+        const nnx = nx * invLen;
+        const nny = ny * invLen;
+        const nnz = invLen;
+
+        const nDotL = nnx * lx + nny * ly + nnz * lz;
+        const nDotH = nnx * hx + nny * hy + nnz * hz;
+
+        // Subtle organic depth without artificial dark CG embossing
+        const shade = clamp(0.92 + 0.14 * nDotL, 0.87, 1.06);
+
+        // Organic dappled wet-medium pools (some patches freshly wet, adjacent areas softly satin)
+        const rx = gx * 0.8 - gy * 0.6;
+        const ry = gx * 0.6 + gy * 0.8;
+        const pMacro = snoise(rx * 0.016, ry * 0.016, seed + 701);
+        const pMeso = snoise(rx * 0.058, ry * 0.058, seed + 733);
+        const tooth = BASE_TOOTH[ty + ((gx + toothOffX) & 127)];
+        const wetPool = sstep(0.3, 0.72, pMacro * 0.55 + pMeso * 0.3 + hC * 0.18);
+        const microSparkle = sstep(0.3, 0.78, tooth * 0.62 + hC * 0.38);
+
+        let spec = 0;
+        if (nDotH > 0.38) {
+          const p2 = nDotH * nDotH;
+          const p4 = p2 * p2;
+          const p8 = p4 * p4;
+          const p24 = p8 * p8 * p8;
+          const p64 = p24 * p24 * p4;
+          const satinBloom = p8 * 0.12 * (0.35 + 0.65 * wetPool);
+          const toothGlint = (p24 * 0.24 + p64 * 0.34) * (0.28 + 0.72 * wetPool) * microSparkle;
+          spec = clamp(satinBloom + toothGlint, 0, 0.62);
+        }
+
+        const r0 = clamp(out[o4] * shade, 0, 255);
+        const g0 = clamp(out[o4 + 1] * shade, 0, 255);
+        const b0 = clamp(out[o4 + 2] * shade, 0, 255);
+
+        out[o4] = clamp(Math.round(r0 + (244 - r0) * spec), 0, 255);
+        out[o4 + 1] = clamp(Math.round(g0 + (246 - g0) * spec), 0, 255);
+        out[o4 + 2] = clamp(Math.round(b0 + (243 - b0) * spec), 0, 255);
+      }
+    }
+  }
+
+  return out;
+}
+
+// Quintic-interpolated value noise (zero derivative creases / zero square lattice artifacts)
+const snoise = (x: number, y: number, s: number): number => {
+  const xi = Math.floor(x);
+  const yi = Math.floor(y);
+  const xf = x - xi;
+  const yf = y - yi;
+  const u = xf * xf * xf * (xf * (xf * 6 - 15) + 10);
+  const v = yf * yf * yf * (yf * (yf * 6 - 15) + 10);
+  const a = hash(xi, yi, s);
+  const b = hash(xi + 1, yi, s);
+  const c = hash(xi, yi + 1, s);
+  const d = hash(xi + 1, yi + 1, s);
+  return a + (b - a) * u + (c - a) * v + (a - b - c + d) * u * v;
+};
+
+// Precomputed sRGB <-> Linear LUTs & 6-band Kubelka-Munk spectral matrices
+// Ensures realistic pigment mixing (Blue + Yellow -> Green, Red + Yellow -> Orange, Red + Blue -> Violet)
+const SRGB_TO_LIN = new Float32Array(256);
+for (let i = 0; i < 256; i++) {
+  SRGB_TO_LIN[i] = Math.pow(i / 255, 2.2);
+}
+const LIN_TO_SRGB = new Uint8Array(1025);
+for (let i = 0; i <= 1024; i++) {
+  LIN_TO_SRGB[i] = clamp(Math.round(Math.pow(i / 1024, 1 / 2.2) * 255), 0, 255);
+}
+
+const KM_M = [
+  [0.92, 0.06, 0.02], // Red
+  [0.48, 0.50, 0.02], // Orange / Yellow
+  [0.10, 0.78, 0.12], // Yellow-Green
+  [0.00, 0.70, 0.30], // Green-Cyan (Blue + Yellow crossover)
+  [0.00, 0.16, 0.84], // Cyan-Blue
+  [0.24, 0.00, 0.76], // Violet (Red + Blue crossover)
+] as const;
+
+const KM_MP = [
+  [0.873039, 0.344059, -0.097005, -0.188819, -0.103591, 0.172317],
+  [-0.169987, 0.316395, 0.625187, 0.535452, -0.06538, -0.241667],
+  [-0.070445, -0.143074, -0.100303, 0.073083, 0.64276, 0.597979],
+] as const;
+
+export interface SmudgeParams {
+  srcRgba: Uint8ClampedArray;
+  mask: Uint8Array;
+  alphaMask?: Float32Array | null;
+  dryMask?: Float32Array | null;
+  flowX?: Float32Array | null;
+  flowY?: Float32Array | null;
+  W: number;
+  H: number;
+  ox: number;
+  oy: number;
+  bandW: number;
+  bristleW: number;
+  edge: number;
+  dry: number;
+  blur?: number;
+  wobble?: number;
+  spacing?: number;
+  curve?: number;
+  opacity?: number;
+  phi: number;
+  seed: number;
+  oilWet?: boolean;
+  wetSmudge?: boolean;
+  wetLightAngle?: number;
+}
+
+export interface SmudgeResult {
+  rgba: Uint8Array;
+  smudgeMask: Float32Array;
+}
+
+function computePaintEdgeField(
+  srcRgba: Uint8ClampedArray,
+  W: number,
+  H: number
+): { paintDist: Float32Array; nearestIdx: Int32Array; hasPaint: boolean } {
+  const N = W * H;
+  const paintDist = new Float32Array(N);
+  const nearestIdx = new Int32Array(N);
+  const INF = 1e9;
+  const a = 1;
+  const b = 1.41421356;
+  let hasPaint = false;
+
+  for (let i = 0; i < N; i++) {
+    if (srcRgba[i * 4 + 3] > 10) {
+      paintDist[i] = 0;
+      nearestIdx[i] = i;
+      hasPaint = true;
+    } else {
+      paintDist[i] = INF;
+      nearestIdx[i] = -1;
+    }
+  }
+
+  if (!hasPaint) {
+    return { paintDist, nearestIdx, hasPaint: false };
+  }
+
+  for (let y = 0; y < H; y++) {
+    const row = y * W;
+    const prev = row - W;
+    for (let x = 0; x < W; x++) {
+      const i = row + x;
+      let v = paintDist[i];
+      if (v === 0) continue;
+      let best = nearestIdx[i];
+      if (x > 0) {
+        const t = paintDist[i - 1] + a;
+        if (t < v) {
+          v = t;
+          best = nearestIdx[i - 1];
+        }
+        if (y > 0) {
+          const t2 = paintDist[prev + x - 1] + b;
+          if (t2 < v) {
+            v = t2;
+            best = nearestIdx[prev + x - 1];
+          }
+        }
+      }
+      if (y > 0) {
+        const t = paintDist[prev + x] + a;
+        if (t < v) {
+          v = t;
+          best = nearestIdx[prev + x];
+        }
+        if (x < W - 1) {
+          const t2 = paintDist[prev + x + 1] + b;
+          if (t2 < v) {
+            v = t2;
+            best = nearestIdx[prev + x + 1];
+          }
+        }
+      }
+      paintDist[i] = v;
+      nearestIdx[i] = best;
+    }
+  }
+
+  for (let y = H - 1; y >= 0; y--) {
+    const row = y * W;
+    const next = row + W;
+    for (let x = W - 1; x >= 0; x--) {
+      const i = row + x;
+      let v = paintDist[i];
+      if (v === 0) continue;
+      let best = nearestIdx[i];
+      if (x < W - 1) {
+        const t = paintDist[i + 1] + a;
+        if (t < v) {
+          v = t;
+          best = nearestIdx[i + 1];
+        }
+        if (y < H - 1) {
+          const t2 = paintDist[next + x + 1] + b;
+          if (t2 < v) {
+            v = t2;
+            best = nearestIdx[next + x + 1];
+          }
+        }
+      }
+      if (y < H - 1) {
+        const t = paintDist[next + x] + a;
+        if (t < v) {
+          v = t;
+          best = nearestIdx[next + x];
+        }
+        if (x > 0) {
+          const t2 = paintDist[next + x - 1] + b;
+          if (t2 < v) {
+            v = t2;
+            best = nearestIdx[next + x - 1];
+          }
+        }
+      }
+      paintDist[i] = v;
+      nearestIdx[i] = best;
+    }
+  }
+
+  return { paintDist, nearestIdx, hasPaint };
+}
+
+function wetSmudgePaint(p: SmudgeParams): SmudgeResult {
+  const {
+    srcRgba,
+    mask,
+    alphaMask = null,
+    dryMask = null,
+    flowX = null,
+    flowY = null,
+    W,
+    H,
+    ox,
+    oy,
+    bandW,
+    bristleW,
+    edge,
+    dry,
+    blur = 0,
+    wobble = 0,
+    spacing = 1,
+    curve = 0.25,
+    opacity = 1,
+    phi,
+    seed,
+    oilWet = false,
+    wetLightAngle = 0,
+  } = p;
+
+  const N = W * H;
+  const out = new Uint8Array(srcRgba.length);
+  out.set(srcRgba);
+
+  const { paintDist, nearestIdx, hasPaint } = computePaintEdgeField(srcRgba, W, H);
+  if (!hasPaint) {
+    return { rgba: out, smudgeMask: new Float32Array(N) };
+  }
+
+  const seedA = alphaMask ? new Float32Array(alphaMask) : null;
+  const seedD = dryMask ? new Float32Array(dryMask) : null;
+  const seedFX = flowX ? new Float32Array(flowX) : null;
+  const seedFY = flowY ? new Float32Array(flowY) : null;
+
+  const sd = chamfer(mask, W, H, 0);
+  {
+    const dOut = chamfer(mask, W, H, 1, seedA, seedD, seedFX, seedFY);
+    for (let i = 0; i < N; i++) {
+      sd[i] -= dOut[i];
+    }
+  }
+
+  const dryN = clamp(dry, 0, 1);
+  const edgeN = clamp(edge, 0, 1);
+  const sp = clamp(spacing, 0.25, 2.5);
+  const crv = clamp(curve, 0, 1);
+  const masterOp = clamp(opacity, 0.05, 1);
+  const wetness = 1 - dryN * 0.58;
+
+  const cosP = Math.cos(phi);
+  const sinP = Math.sin(phi);
+  const bWidth = Math.max(1.2, bristleW * 0.48);
+
+  const maxSpread = clamp(bandW * (0.95 + wetness * 1.25) * (0.85 + 0.15 / Math.sqrt(sp)), 22, 168);
+  const lobeMargin = clamp(bandW * (0.3 + 0.36 * edgeN + 0.24 * wetness), 12, 62);
+  const wobAmp = wobble > 0 ? wobble * 1.15 : 0;
+  const softAA = clamp(2.2 + blur * 0.55 + wetness * 1.4, 1.8, 9.5);
+
+  const covBuf = new Float32Array(N);
+  const bloomSdBuf = new Float32Array(N);
+  const macroBuf = new Float32Array(N);
+  const mesoBuf = new Float32Array(N);
+  const capBuf = new Float32Array(N);
+  const poolBuf = new Float32Array(N);
+
+  let minAx = W - 1;
+  let minAy = H - 1;
+  let maxAx = 0;
+  let maxAy = 0;
+
+  for (let y = 0; y < H; y++) {
+    const gy = oy + y;
+    const row = y * W;
+    for (let x = 0; x < W; x++) {
+      const i = row + x;
+      const pDist = paintDist[i];
+      if (pDist > maxSpread + lobeMargin) continue;
+      const dStroke = sd[i];
+      if (dStroke < -(lobeMargin + wobAmp + softAA + 12)) continue;
+
+      const gx = ox + x;
+      const rx = gx * 0.8 - gy * 0.6;
+      const ry = gx * 0.6 + gy * 0.8;
+
+      let outX = cosP;
+      let outY = sinP;
+      const nIdx = nearestIdx[i];
+      if (pDist > 0.5 && nIdx >= 0) {
+        const nx = nIdx % W;
+        const ny = (nIdx / W) | 0;
+        const dx = x - nx;
+        const dy = y - ny;
+        const dLen = Math.sqrt(dx * dx + dy * dy) || 1;
+        outX = dx / dLen;
+        outY = dy / dLen;
+      }
+
+      const fx = seedFX ? seedFX[i] : cosP;
+      const fy = seedFY ? seedFY[i] : sinP;
+      const dirAlign = outX * fx + outY * fy;
+      const spreadLimit =
+        seedFX && pDist > 0.5
+          ? maxSpread * (0.64 + 0.52 * clamp(dirAlign, -0.3, 1))
+          : maxSpread;
+
+      // Multi-scale organic cauliflower warp + feathered edge modulation
+      const wx = (snoise(rx * 0.02, ry * 0.02, seed + 811) - 0.5) * lobeMargin * 1.18;
+      const wy = (snoise(rx * 0.02, ry * 0.02, seed + 823) - 0.5) * lobeMargin * 1.18;
+      const ux = gx + wx;
+      const uy = gy + wy;
+
+      const macro = snoise(ux * 0.03, uy * 0.03, seed + 839);
+      const meso = snoise(ux * 0.075, uy * 0.075, seed + 853);
+      const capillary = snoise(
+        ux * 0.22 + outX * 0.14,
+        uy * 0.22 + outY * 0.14,
+        seed + 863
+      );
+
+      // PoolMask determines where water pools into crisp backrun rings vs feathers softly into dry tooth
+      const poolRaw = macro * 0.56 + meso * 0.28 + capillary * 0.16;
+      const poolMask = sstep(0.32, 0.72, poolRaw);
+
+      const lobeShift =
+        (macro - 0.5) * lobeMargin * 1.28 +
+        (meso - 0.5) * (lobeMargin * 0.56) +
+        (capillary - 0.5) * clamp(bandW * (0.14 + 0.18 * edgeN), 4, 16) +
+        (wobAmp > 0 ? (snoise(rx * 0.048, ry * 0.048, seed + 877) - 0.5) * wobAmp * 1.3 : 0);
+
+      const strokeReach = dStroke + lobeMargin * 0.48;
+      const paintReach = spreadLimit - pDist;
+      const rawFront = Math.min(strokeReach, paintReach);
+      const bloomSd = rawFront + lobeShift;
+
+      // Pooled edges have a crisp water meniscus; unpooled zones feather gently outward onto cold-press tooth
+      const localSoft = softAA * (1.55 - 0.95 * poolMask);
+      if (bloomSd <= -localSoft) continue;
+
+      const rawCov = sstep(-localSoft, localSoft * 0.55, bloomSd);
+      const pAlpha = seedA
+        ? mask[i]
+          ? clamp(seedA[i] * 1.18, 0.12, 1)
+          : clamp(seedA[i] * 2.0, 0.22, 1)
+        : 1;
+      const cov = rawCov * pAlpha;
+      if (cov <= 0.005) continue;
+
+      covBuf[i] = cov;
+      bloomSdBuf[i] = bloomSd;
+      macroBuf[i] = macro;
+      mesoBuf[i] = meso;
+      capBuf[i] = capillary;
+      poolBuf[i] = poolMask;
+
+      if (x < minAx) minAx = x;
+      if (x > maxAx) maxAx = x;
+      if (y < minAy) minAy = y;
+      if (y > maxAy) maxAy = y;
+    }
+  }
+
+  if (minAx > maxAx || minAy > maxAy) {
+    return { rgba: out, smudgeMask: covBuf };
+  }
+
+  const dragLen = clamp(bandW * (0.55 + wetness * 0.82), 12, 112);
+  const fCurl = 1 / Math.max(14, bandW * 0.6);
+  const tapFracs = [0.04, 0.14, 0.28, 0.46, 0.68, 0.9, 1.12];
+  const tapWeights = [0.6, 0.85, 1.0, 0.95, 0.8, 0.62, 0.42];
+
+  for (let y = minAy; y <= maxAy; y++) {
+    const gy = oy + y;
+    const row = y * W;
+    const ty = gy & 127;
+    for (let x = minAx; x <= maxAx; x++) {
+      const i = row + x;
+      const cov = covBuf[i];
+      if (cov <= 0.005) continue;
+
+      const gx = ox + x;
+      const rx = gx * 0.8 - gy * 0.6;
+      const ry = gx * 0.6 + gy * 0.8;
+      const pDist = paintDist[i];
+      const bloomSd = bloomSdBuf[i];
+      const macro = macroBuf[i];
+      const meso = mesoBuf[i];
+      const cap = capBuf[i];
+      const poolMask = poolBuf[i];
+
+      let pullX = -(seedFX ? seedFX[i] : cosP);
+      let pullY = -(seedFY ? seedFY[i] : sinP);
+      const nIdx = nearestIdx[i];
+      if (pDist > 0.5 && nIdx >= 0) {
+        const nx = nIdx % W;
+        const ny = (nIdx / W) | 0;
+        const toSrcX = (nx - x) / pDist;
+        const toSrcY = (ny - y) / pDist;
+        const blendBack = seedFX ? 0.58 : 0.76;
+        pullX = pullX * (1 - blendBack) + toSrcX * blendBack;
+        pullY = pullY * (1 - blendBack) + toSrcY * blendBack;
+        const plen = Math.sqrt(pullX * pullX + pullY * pullY) || 1;
+        pullX /= plen;
+        pullY /= plen;
+      }
+
+      const curlA = (snoise(rx * fCurl, ry * fCurl, seed + 907) - 0.5) * (0.68 + 0.62 * crv);
+      const curlB = (snoise(rx * fCurl, ry * fCurl, seed + 919) - 0.5) * (0.68 + 0.62 * crv);
+      const perpX = -pullY;
+      const perpY = pullX;
+
+      let km0 = 0;
+      let km1 = 0;
+      let km2 = 0;
+      let km3 = 0;
+      let km4 = 0;
+      let km5 = 0;
+      let sumAlphaW = 0;
+      let sumW = 0;
+
+      const o4 = i * 4;
+      const origA = srcRgba[o4 + 3] / 255;
+      if (origA > 0.002) {
+        const anchorW = 0.36 + dryN * 0.32;
+        const wa = origA * anchorW;
+        const lr = SRGB_TO_LIN[srcRgba[o4]];
+        const lg = SRGB_TO_LIN[srcRgba[o4 + 1]];
+        const lb = SRGB_TO_LIN[srcRgba[o4 + 2]];
+
+        const r0 = clamp(KM_M[0][0] * lr + KM_M[0][1] * lg + KM_M[0][2] * lb, 0.008, 0.996);
+        const r1 = clamp(KM_M[1][0] * lr + KM_M[1][1] * lg + KM_M[1][2] * lb, 0.008, 0.996);
+        const r2 = clamp(KM_M[2][0] * lr + KM_M[2][1] * lg + KM_M[2][2] * lb, 0.008, 0.996);
+        const r3 = clamp(KM_M[3][0] * lr + KM_M[3][1] * lg + KM_M[3][2] * lb, 0.008, 0.996);
+        const r4 = clamp(KM_M[4][0] * lr + KM_M[4][1] * lg + KM_M[4][2] * lb, 0.008, 0.996);
+        const r5 = clamp(KM_M[5][0] * lr + KM_M[5][1] * lg + KM_M[5][2] * lb, 0.008, 0.996);
+
+        km0 += (((1 - r0) * (1 - r0)) / (2 * r0)) * wa;
+        km1 += (((1 - r1) * (1 - r1)) / (2 * r1)) * wa;
+        km2 += (((1 - r2) * (1 - r2)) / (2 * r2)) * wa;
+        km3 += (((1 - r3) * (1 - r3)) / (2 * r3)) * wa;
+        km4 += (((1 - r4) * (1 - r4)) / (2 * r4)) * wa;
+        km5 += (((1 - r5) * (1 - r5)) / (2 * r5)) * wa;
+        sumAlphaW += wa;
+        sumW += anchorW;
+      }
+
+      const baseReach = pDist > 0.5 ? Math.max(pDist * 1.12, dragLen) : dragLen;
+      for (let t = 0; t < 7; t++) {
+        const f = tapFracs[t];
+        const distBack = baseReach * f;
+        const jitS = curlA * dragLen * 0.34 * f;
+        const jitT = curlB * dragLen * 0.44 * f;
+        const sx = clamp(Math.round(x + pullX * (distBack + jitS) + perpX * jitT), 0, W - 1);
+        const sy = clamp(Math.round(y + pullY * (distBack + jitS) + perpY * jitT), 0, H - 1);
+        const s4 = (sy * W + sx) * 4;
+        const a = srcRgba[s4 + 3] / 255;
+        const w = tapWeights[t];
+        if (origA > 0.002 || a > 0.002) {
+          sumW += w * (origA > 0.002 ? 1 : 0.72);
+        }
+        if (a <= 0.002) continue;
+
+        const wa = a * w;
+        const lr = SRGB_TO_LIN[srcRgba[s4]];
+        const lg = SRGB_TO_LIN[srcRgba[s4 + 1]];
+        const lb = SRGB_TO_LIN[srcRgba[s4 + 2]];
+
+        const r0 = clamp(KM_M[0][0] * lr + KM_M[0][1] * lg + KM_M[0][2] * lb, 0.008, 0.996);
+        const r1 = clamp(KM_M[1][0] * lr + KM_M[1][1] * lg + KM_M[1][2] * lb, 0.008, 0.996);
+        const r2 = clamp(KM_M[2][0] * lr + KM_M[2][1] * lg + KM_M[2][2] * lb, 0.008, 0.996);
+        const r3 = clamp(KM_M[3][0] * lr + KM_M[3][1] * lg + KM_M[3][2] * lb, 0.008, 0.996);
+        const r4 = clamp(KM_M[4][0] * lr + KM_M[4][1] * lg + KM_M[4][2] * lb, 0.008, 0.996);
+        const r5 = clamp(KM_M[5][0] * lr + KM_M[5][1] * lg + KM_M[5][2] * lb, 0.008, 0.996);
+
+        km0 += (((1 - r0) * (1 - r0)) / (2 * r0)) * wa;
+        km1 += (((1 - r1) * (1 - r1)) / (2 * r1)) * wa;
+        km2 += (((1 - r2) * (1 - r2)) / (2 * r2)) * wa;
+        km3 += (((1 - r3) * (1 - r3)) / (2 * r3)) * wa;
+        km4 += (((1 - r4) * (1 - r4)) / (2 * r4)) * wa;
+        km5 += (((1 - r5) * (1 - r5)) / (2 * r5)) * wa;
+        sumAlphaW += wa;
+      }
+
+      if (sumAlphaW <= 0.08 && nIdx >= 0) {
+        const n4 = nIdx * 4;
+        const na = srcRgba[n4 + 3] / 255;
+        if (na > 0.002) {
+          const w = 1.25;
+          const wa = na * w;
+          const lr = SRGB_TO_LIN[srcRgba[n4]];
+          const lg = SRGB_TO_LIN[srcRgba[n4 + 1]];
+          const lb = SRGB_TO_LIN[srcRgba[n4 + 2]];
+
+          const r0 = clamp(KM_M[0][0] * lr + KM_M[0][1] * lg + KM_M[0][2] * lb, 0.008, 0.996);
+          const r1 = clamp(KM_M[1][0] * lr + KM_M[1][1] * lg + KM_M[1][2] * lb, 0.008, 0.996);
+          const r2 = clamp(KM_M[2][0] * lr + KM_M[2][1] * lg + KM_M[2][2] * lb, 0.008, 0.996);
+          const r3 = clamp(KM_M[3][0] * lr + KM_M[3][1] * lg + KM_M[3][2] * lb, 0.008, 0.996);
+          const r4 = clamp(KM_M[4][0] * lr + KM_M[4][1] * lg + KM_M[4][2] * lb, 0.008, 0.996);
+          const r5 = clamp(KM_M[5][0] * lr + KM_M[5][1] * lg + KM_M[5][2] * lb, 0.008, 0.996);
+
+          km0 += (((1 - r0) * (1 - r0)) / (2 * r0)) * wa;
+          km1 += (((1 - r1) * (1 - r1)) / (2 * r1)) * wa;
+          km2 += (((1 - r2) * (1 - r2)) / (2 * r2)) * wa;
+          km3 += (((1 - r3) * (1 - r3)) / (2 * r3)) * wa;
+          km4 += (((1 - r4) * (1 - r4)) / (2 * r4)) * wa;
+          km5 += (((1 - r5) * (1 - r5)) / (2 * r5)) * wa;
+          sumAlphaW += wa;
+          sumW += w;
+        }
+      }
+
+      if (sumAlphaW <= 1e-4 || sumW <= 0) continue;
+
+      const invAW = 1 / sumAlphaW;
+      const m0 = km0 * invAW;
+      const m1 = km1 * invAW;
+      const m2 = km2 * invAW;
+      const m3 = km3 * invAW;
+      const m4 = km4 * invAW;
+      const m5 = km5 * invAW;
+
+      const s0 = 1 + m0 - Math.sqrt(m0 * m0 + 2 * m0);
+      const s1 = 1 + m1 - Math.sqrt(m1 * m1 + 2 * m1);
+      const s2 = 1 + m2 - Math.sqrt(m2 * m2 + 2 * m2);
+      const s3 = 1 + m3 - Math.sqrt(m3 * m3 + 2 * m3);
+      const s4 = 1 + m4 - Math.sqrt(m4 * m4 + 2 * m4);
+      const s5 = 1 + m5 - Math.sqrt(m5 * m5 + 2 * m5);
+
+      const linR = clamp(
+        KM_MP[0][0] * s0 + KM_MP[0][1] * s1 + KM_MP[0][2] * s2 + KM_MP[0][3] * s3 + KM_MP[0][4] * s4 + KM_MP[0][5] * s5,
+        0,
+        1
+      );
+      const linG = clamp(
+        KM_MP[1][0] * s0 + KM_MP[1][1] * s1 + KM_MP[1][2] * s2 + KM_MP[1][3] * s3 + KM_MP[1][4] * s4 + KM_MP[1][5] * s5,
+        0,
+        1
+      );
+      const linB = clamp(
+        KM_MP[2][0] * s0 + KM_MP[2][1] * s1 + KM_MP[2][2] * s2 + KM_MP[2][3] * s3 + KM_MP[2][4] * s4 + KM_MP[2][5] * s5,
+        0,
+        1
+      );
+
+      let mixR = LIN_TO_SRGB[(linR * 1024 + 0.5) | 0];
+      let mixG = LIN_TO_SRGB[(linG * 1024 + 0.5) | 0];
+      let mixB = LIN_TO_SRGB[(linB * 1024 + 0.5) | 0];
+
+      const tooth = BASE_TOOTH[ty * TILE + (gx & 127)];
+      const localDry = seedD ? clamp(seedD[i], 0, 1) : dryN;
+
+      // Selective capillary backrun rim + delicate secondary inner tide-mark on pooled lobes
+      const ringW = clamp(2.0 + wetness * 2.6 + (cap - 0.5) * 1.4, 1.5, 5.4);
+      let ringPrimary = 0;
+      if (bloomSd >= -0.6 && bloomSd <= ringW * 2.2) {
+        const rp = (bloomSd - ringW * 0.36) / (ringW * 0.52);
+        ringPrimary = Math.exp(-rp * rp);
+      }
+      let ringSecondary = 0;
+      if (bloomSd >= ringW * 1.8 && bloomSd <= ringW * 5.4) {
+        const rs = (bloomSd - ringW * 3.3) / (ringW * 0.85);
+        ringSecondary = Math.exp(-rs * rs) * 0.38 * poolMask;
+      }
+      const ringBreak = sstep(0.18, 0.74, meso * 0.55 + tooth * 0.45);
+      const edgeGain = pDist > 0.5 ? 1.0 : 0.62;
+      const ringStrength = clamp(
+        (ringPrimary * (0.28 + 0.72 * poolMask) + ringSecondary) * (0.42 + 0.58 * ringBreak) * edgeGain,
+        0,
+        1
+      );
+
+      const distNorm = clamp(pDist / maxSpread, 0, 1);
+      const softWashFade = pDist > 0.5 ? Math.exp(-distNorm * (1.25 - 0.52 * wetness)) : 1;
+      const interiorWash = pDist > 1.2 ? sstep(0, ringW * 1.4, bloomSd) * (1 - ringStrength) : 0;
+
+      if (ringStrength > 0.01 || interiorWash > 0.01) {
+        const [hC, sC, lC] = rgb2hsl(mixR, mixG, mixB);
+        const satBoost = 1 + 0.38 * ringStrength - 0.06 * interiorWash * (1 - poolMask * 0.5);
+        const lightShift =
+          -0.24 * ringStrength * lC +
+          0.11 * interiorWash * (1 - lC) * distNorm * (1.0 - 0.35 * poolMask);
+        const [rr, gg, bb] = hsl2rgb(
+          hC,
+          clamp(sC * satBoost + 0.09 * ringStrength, 0, 1),
+          clamp(lC + lightShift, 0.04, 0.96)
+        );
+        mixR = clamp(Math.round(rr), 0, 255);
+        mixG = clamp(Math.round(gg), 0, 255);
+        mixB = clamp(Math.round(bb), 0, 255);
+      }
+
+      // Cold-press paper tooth granulation & valley settling inside washed areas
+      const valleySettle = (tooth - 0.5) * (0.16 + 0.2 * distNorm);
+      const granShift = 1 + valleySettle + (macro - 0.5) * 0.07;
+      mixR = clamp(Math.round(mixR * granShift), 0, 255);
+      mixG = clamp(Math.round(mixG * granShift), 0, 255);
+      mixB = clamp(Math.round(mixB * granShift), 0, 255);
+
+      const avgA = clamp(sumAlphaW / sumW, 0.08, 1);
+      const toothAlpha = 0.72 + 0.36 * tooth;
+      const washAlpha =
+        pDist > 0.5
+          ? avgA *
+            clamp(softWashFade * (0.72 + 0.28 * poolMask), 0.14, 0.94) *
+            clamp(toothAlpha, 0.55, 1.05)
+          : avgA;
+      const ringAlpha = Math.max(washAlpha, Math.min(0.95, avgA * (0.78 + 0.2 * poolMask)));
+      const targetA = clamp(
+        (washAlpha + (ringAlpha - washAlpha) * ringStrength) * (1 - localDry * 0.14),
+        0,
+        1
+      );
+
+      const mixStr = clamp(cov * masterOp, 0, 1);
+      const outA = origA + (targetA - origA) * mixStr;
+      if (outA <= 0.002) {
+        out[o4] = 0;
+        out[o4 + 1] = 0;
+        out[o4 + 2] = 0;
+        out[o4 + 3] = 0;
+        continue;
+      }
+
+      if (origA <= 0.002) {
+        out[o4] = mixR;
+        out[o4 + 1] = mixG;
+        out[o4 + 2] = mixB;
+        out[o4 + 3] = clamp(Math.round(outA * 255), 0, 255);
+      } else {
+        const origPreR = srcRgba[o4] * origA;
+        const origPreG = srcRgba[o4 + 1] * origA;
+        const origPreB = srcRgba[o4 + 2] * origA;
+        const mixPreR = mixR * targetA;
+        const mixPreG = mixG * targetA;
+        const mixPreB = mixB * targetA;
+
+        out[o4] = clamp(Math.round((origPreR + (mixPreR - origPreR) * mixStr) / outA), 0, 255);
+        out[o4 + 1] = clamp(Math.round((origPreG + (mixPreG - origPreG) * mixStr) / outA), 0, 255);
+        out[o4 + 2] = clamp(Math.round((origPreB + (mixPreB - origPreB) * mixStr) / outA), 0, 255);
+        out[o4 + 3] = clamp(Math.round(outA * 255), 0, 255);
+      }
+    }
+  }
+
+  if (oilWet) {
+    const sHeight = new Float32Array(N);
+    const lipSpan = clamp(bandW * 0.065, 1.5, 3.2);
+    const hairScale = 1 / Math.max(1.4, bWidth * 0.85);
+    for (let y = minAy; y <= maxAy; y++) {
+      const gy = oy + y;
+      const row = y * W;
+      const ty = (gy & 127) * TILE;
+      for (let x = minAx; x <= maxAx; x++) {
+        const i = row + x;
+        const cov = covBuf[i];
+        const a = out[i * 4 + 3];
+        if (cov <= 0.02 || a <= 8) continue;
+        const gx = ox + x;
+        const sCoord = gx * cosP + gy * sinP;
+        const tCoord = -gx * sinP + gy * cosP;
+        const hairPrimary = snoise(tCoord * hairScale, sCoord * 0.016, seed + 613);
+        const tooth = BASE_TOOTH[ty + (gx & 127)];
+        const bevel = sstep(-1.0, lipSpan, bloomSdBuf[i]);
+        sHeight[i] = (0.2 + hairPrimary * 0.45 + tooth * 0.25) * bevel * cov * (a / 255);
+      }
+    }
+    const { lx, ly, lz, hx, hy, hz } = computeUnifiedWetLight(wetLightAngle);
+    const relief = clamp(2.0 + bandW * 0.015, 2.0, 3.2);
+    for (let y = minAy; y <= maxAy; y++) {
+      const row = y * W;
+      const yU = y > 0 ? (y - 1) * W : row;
+      const yD = y < H - 1 ? (y + 1) * W : row;
+      for (let x = minAx; x <= maxAx; x++) {
+        const i = row + x;
+        if (covBuf[i] <= 0.02 || out[i * 4 + 3] <= 8) continue;
+        const hC = sHeight[i];
+        const hL = x > 0 ? sHeight[i - 1] : hC * 0.5;
+        const hR = x < W - 1 ? sHeight[i + 1] : hC * 0.5;
+        const hU = sHeight[yU + x];
+        const hD = sHeight[yD + x];
+        const nx = (hL - hR) * relief;
+        const ny = (hU - hD) * relief;
+        const invLen = 1 / Math.sqrt(nx * nx + ny * ny + 1);
+        const nDotL = (nx * lx + ny * ly + lz) * invLen;
+        const nDotH = (nx * hx + ny * hy + hz) * invLen;
+        const shade = clamp(0.94 + 0.12 * nDotL, 0.89, 1.05);
+        let spec = 0;
+        if (nDotH > 0.42) {
+          const p2 = nDotH * nDotH;
+          const p8 = p2 * p2 * p2 * p2;
+          spec = clamp(p8 * 0.22, 0, 0.42);
+        }
+        const o4 = i * 4;
+        const r0 = clamp(out[o4] * shade, 0, 255);
+        const g0 = clamp(out[o4 + 1] * shade, 0, 255);
+        const b0 = clamp(out[o4 + 2] * shade, 0, 255);
+        out[o4] = clamp(Math.round(r0 + (244 - r0) * spec), 0, 255);
+        out[o4 + 1] = clamp(Math.round(g0 + (246 - g0) * spec), 0, 255);
+        out[o4 + 2] = clamp(Math.round(b0 + (243 - b0) * spec), 0, 255);
+      }
+    }
+  }
+
+  return { rgba: out, smudgeMask: covBuf };
+}
+
+export function smudgePaint(p: SmudgeParams): SmudgeResult {
+  if (p.wetSmudge) {
+    return wetSmudgePaint(p);
+  }
+  const {
+    srcRgba,
+    mask,
+    alphaMask = null,
+    dryMask = null,
+    W,
+    H,
+    ox,
+    oy,
+    bandW,
+    bristleW,
+    edge,
+    dry,
+    blur = 0,
+    wobble = 0,
+    spacing = 1,
+    curve = 0.25,
+    opacity = 1,
+    phi,
+    seed,
+    oilWet = false,
+    wetLightAngle = 0,
+  } = p;
+
+  const N = W * H;
+  const seedA = alphaMask ? new Float32Array(alphaMask) : null;
+  const seedD = dryMask ? new Float32Array(dryMask) : null;
+  const sd = chamfer(mask, W, H, 0);
+  {
+    const dOut = chamfer(mask, W, H, 1, seedA, seedD);
+    for (let i = 0; i < N; i++) {
+      sd[i] -= dOut[i];
+    }
+  }
+
+  const dryN = clamp(dry, 0, 1);
+  const edgeN = clamp(edge, 0, 1);
+  const sp = clamp(spacing, 0.25, 2.5);
+  const crv = clamp(curve, 0, 1);
+  const masterOp = clamp(opacity, 0.05, 1);
+
+  const cosP = Math.cos(phi);
+  const sinP = Math.sin(phi);
+  const bWidth = Math.max(1.2, bristleW * 0.48);
+
+  const feather = Math.max(4, blur * 1.1 + bandW * 0.14);
+  const wobAmp = wobble > 0 ? wobble * 1.15 : 0;
+  const bristleFringe = Math.max(3, bandW * (0.14 + 0.22 * edgeN));
+
+  const covBuf = new Float32Array(N);
+  let minAx = W - 1;
+  let minAy = H - 1;
+  let maxAx = 0;
+  let maxAy = 0;
+
+  for (let y = 0; y < H; y++) {
+    const gy = oy + y;
+    const row = y * W;
+    for (let x = 0; x < W; x++) {
+      const gx = ox + x;
+      const i = row + x;
+      let dVal = sd[i];
+      if (dVal < -feather - wobAmp - bristleFringe - 4) continue;
+
+      // Rotated coords to eliminate any axis-aligned noise grid feel
+      const rx = gx * 0.8 - gy * 0.6;
+      const ry = gx * 0.6 + gy * 0.8;
+
+      if (wobAmp > 0) {
+        const wn =
+          (snoise(rx * 0.042, ry * 0.042, seed + 501) - 0.5) * 1.35 +
+          (snoise(gx * 0.13, gy * 0.13, seed + 509) - 0.5) * 0.65;
+        dVal += wn * wobAmp;
+      }
+
+      // Organic bristle-tipped ragged boundary wisps (like dragged gouache fibers)
+      const sCoord = gx * cosP + gy * sinP;
+      const tCoord = -gx * sinP + gy * cosP;
+      const bTooth = snoise(tCoord / (bWidth * 1.25), sCoord * 0.022, seed + 521);
+      const bBreak = snoise(rx * 0.085, ry * 0.085, seed + 541);
+      dVal += (bTooth * 0.65 + bBreak * 0.35 - 0.48) * bristleFringe;
+
+      const rawCov = sstep(-feather, 3.0, dVal);
+      const pAlpha = seedA
+        ? mask[i]
+          ? clamp(seedA[i], 0, 1)
+          : clamp(seedA[i] * 3.0, 0.25, 1)
+        : 1;
+      const cov = rawCov * pAlpha;
+      if (cov > 0.005) {
+        covBuf[i] = cov;
+        if (x < minAx) minAx = x;
+        if (x > maxAx) maxAx = x;
+        if (y < minAy) minAy = y;
+        if (y > maxAy) maxAy = y;
+      }
+    }
+  }
+
+  const out = new Uint8Array(srcRgba.length);
+  out.set(srcRgba);
+  if (minAx > maxAx || minAy > maxAy) {
+    return { rgba: out, smudgeMask: covBuf };
+  }
+
+  const reach = clamp(bandW * (0.58 + (1 - dryN) * 0.58) * (0.76 + 0.24 / Math.sqrt(sp)), 10, 120);
+  const mixSpan = clamp(reach * (0.48 + (1 - dryN) * 0.22), 5, 58);
+  const fCoarse = 1 / Math.max(12, bandW * 0.68);
+  const fFine = 1 / Math.max(3, bristleW * 0.9);
+  const uOffsets = [-1, -0.5, 0, 0.5, 1];
+  const uWeights = [0.55, 0.85, 1.0, 0.85, 0.55];
+
+  for (let y = minAy; y <= maxAy; y++) {
+    const gy = oy + y;
+    const row = y * W;
+    const ty = gy & 127;
+    for (let x = minAx; x <= maxAx; x++) {
+      const i = row + x;
+      const cov = covBuf[i];
+      if (cov <= 0.005) continue;
+
+      const gx = ox + x;
+      const rx = gx * 0.8 - gy * 0.6;
+      const ry = gx * 0.6 + gy * 0.8;
+
+      const sCoord = gx * cosP + gy * sinP;
+      const tCoord = -gx * sinP + gy * cosP;
+
+      // Gently curved bristle track across the smudge stroke
+      const tWave = (snoise(sCoord * 0.016, tCoord * 0.016, seed + 17) - 0.5) * bandW * 0.36 * crv;
+      const bristleId = (tCoord + tWave) / bWidth;
+
+      // Per-bristle carry offset (creates crisp green/blue/yellow painterly bristle striations)
+      const bCarry =
+        (snoise(bristleId * 1.15, sCoord * 0.011, seed + 31) - 0.5) * 1.45 +
+        (snoise(bristleId * 2.55, sCoord * 0.026, seed + 71) - 0.5) * 0.55;
+      const bRidge = snoise(bristleId * 2.1, sCoord * 0.032, seed + 89);
+
+      // Rotated smooth organic noise so smudge pockets never form a square grid
+      const swirlS = snoise(rx * fCoarse, ry * fCoarse, seed + 101) - 0.5;
+      const swirlT = snoise(rx * fCoarse, ry * fCoarse, seed + 211) - 0.5;
+      const grainJit = snoise(rx * fFine, ry * fFine, seed + 307) - 0.5;
+
+      const sCenter = bCarry * reach * 0.78 + swirlS * reach * 0.52;
+      const tCenter = swirlT * reach * 0.28 + grainJit * bWidth * 1.25;
+
+      let km0 = 0;
+      let km1 = 0;
+      let km2 = 0;
+      let km3 = 0;
+      let km4 = 0;
+      let km5 = 0;
+      let sumAlphaW = 0;
+      let sumW = 0;
+
+      // Light local anchor so wet pigment fuses seamlessly into surrounding paint
+      const o4 = i * 4;
+      const origA = srcRgba[o4 + 3] / 255;
+      const anchorW = 0.28 + dryN * 0.42;
+      if (origA > 0.002) {
+        const wa = origA * anchorW;
+        const lr = SRGB_TO_LIN[srcRgba[o4]];
+        const lg = SRGB_TO_LIN[srcRgba[o4 + 1]];
+        const lb = SRGB_TO_LIN[srcRgba[o4 + 2]];
+
+        const r0 = clamp(KM_M[0][0] * lr + KM_M[0][1] * lg + KM_M[0][2] * lb, 0.008, 0.996);
+        const r1 = clamp(KM_M[1][0] * lr + KM_M[1][1] * lg + KM_M[1][2] * lb, 0.008, 0.996);
+        const r2 = clamp(KM_M[2][0] * lr + KM_M[2][1] * lg + KM_M[2][2] * lb, 0.008, 0.996);
+        const r3 = clamp(KM_M[3][0] * lr + KM_M[3][1] * lg + KM_M[3][2] * lb, 0.008, 0.996);
+        const r4 = clamp(KM_M[4][0] * lr + KM_M[4][1] * lg + KM_M[4][2] * lb, 0.008, 0.996);
+        const r5 = clamp(KM_M[5][0] * lr + KM_M[5][1] * lg + KM_M[5][2] * lb, 0.008, 0.996);
+
+        km0 += (((1 - r0) * (1 - r0)) / (2 * r0)) * wa;
+        km1 += (((1 - r1) * (1 - r1)) / (2 * r1)) * wa;
+        km2 += (((1 - r2) * (1 - r2)) / (2 * r2)) * wa;
+        km3 += (((1 - r3) * (1 - r3)) / (2 * r3)) * wa;
+        km4 += (((1 - r4) * (1 - r4)) / (2 * r4)) * wa;
+        km5 += (((1 - r5) * (1 - r5)) / (2 * r5)) * wa;
+        sumAlphaW += wa;
+      }
+      sumW += anchorW;
+
+      // Gather 5 pigment taps along the curved noisy bristle track
+      for (let t = 0; t < 5; t++) {
+        const u = uOffsets[t];
+        const sOff = sCenter + u * mixSpan;
+        const tOff = tCenter + (u * u - 0.33) * bandW * 0.16 * crv * (bRidge - 0.5);
+        const sx = clamp(Math.round(x + cosP * sOff - sinP * tOff), 0, W - 1);
+        const sy = clamp(Math.round(y + sinP * sOff + cosP * tOff), 0, H - 1);
+        const s4 = (sy * W + sx) * 4;
+        const w = uWeights[t];
+        const a = srcRgba[s4 + 3] / 255;
+        sumW += w;
+        if (a <= 0.002) continue;
+
+        const wa = a * w;
+        const lr = SRGB_TO_LIN[srcRgba[s4]];
+        const lg = SRGB_TO_LIN[srcRgba[s4 + 1]];
+        const lb = SRGB_TO_LIN[srcRgba[s4 + 2]];
+
+        const r0 = clamp(KM_M[0][0] * lr + KM_M[0][1] * lg + KM_M[0][2] * lb, 0.008, 0.996);
+        const r1 = clamp(KM_M[1][0] * lr + KM_M[1][1] * lg + KM_M[1][2] * lb, 0.008, 0.996);
+        const r2 = clamp(KM_M[2][0] * lr + KM_M[2][1] * lg + KM_M[2][2] * lb, 0.008, 0.996);
+        const r3 = clamp(KM_M[3][0] * lr + KM_M[3][1] * lg + KM_M[3][2] * lb, 0.008, 0.996);
+        const r4 = clamp(KM_M[4][0] * lr + KM_M[4][1] * lg + KM_M[4][2] * lb, 0.008, 0.996);
+        const r5 = clamp(KM_M[5][0] * lr + KM_M[5][1] * lg + KM_M[5][2] * lb, 0.008, 0.996);
+
+        km0 += (((1 - r0) * (1 - r0)) / (2 * r0)) * wa;
+        km1 += (((1 - r1) * (1 - r1)) / (2 * r1)) * wa;
+        km2 += (((1 - r2) * (1 - r2)) / (2 * r2)) * wa;
+        km3 += (((1 - r3) * (1 - r3)) / (2 * r3)) * wa;
+        km4 += (((1 - r4) * (1 - r4)) / (2 * r4)) * wa;
+        km5 += (((1 - r5) * (1 - r5)) / (2 * r5)) * wa;
+        sumAlphaW += wa;
+      }
+
+      if (sumW <= 0) continue;
+      const avgA = sumAlphaW / sumW;
+
+      const localDry = seedD ? clamp(seedD[i], 0, 1) : dryN;
+      const tooth = BASE_TOOTH[ty * TILE + (gx & 127)];
+      const dryGate =
+        localDry > 0.32
+          ? clamp(1 - (localDry - 0.32) * 0.9 * (1 - tooth * 0.65 - bRidge * 0.4), 0.16, 1)
+          : 1;
+      const mixStr = clamp(cov * masterOp * dryGate, 0, 1);
+
+      const outA = origA + (avgA - origA) * mixStr;
+      if (outA <= 0.002 || sumAlphaW <= 1e-4) {
+        out[o4] = 0;
+        out[o4 + 1] = 0;
+        out[o4 + 2] = 0;
+        out[o4 + 3] = 0;
+        continue;
+      }
+
+      const invAW = 1 / sumAlphaW;
+      const m0 = km0 * invAW;
+      const m1 = km1 * invAW;
+      const m2 = km2 * invAW;
+      const m3 = km3 * invAW;
+      const m4 = km4 * invAW;
+      const m5 = km5 * invAW;
+
+      const s0 = 1 + m0 - Math.sqrt(m0 * m0 + 2 * m0);
+      const s1 = 1 + m1 - Math.sqrt(m1 * m1 + 2 * m1);
+      const s2 = 1 + m2 - Math.sqrt(m2 * m2 + 2 * m2);
+      const s3 = 1 + m3 - Math.sqrt(m3 * m3 + 2 * m3);
+      const s4 = 1 + m4 - Math.sqrt(m4 * m4 + 2 * m4);
+      const s5 = 1 + m5 - Math.sqrt(m5 * m5 + 2 * m5);
+
+      const linR = clamp(
+        KM_MP[0][0] * s0 + KM_MP[0][1] * s1 + KM_MP[0][2] * s2 + KM_MP[0][3] * s3 + KM_MP[0][4] * s4 + KM_MP[0][5] * s5,
+        0,
+        1
+      );
+      const linG = clamp(
+        KM_MP[1][0] * s0 + KM_MP[1][1] * s1 + KM_MP[1][2] * s2 + KM_MP[1][3] * s3 + KM_MP[1][4] * s4 + KM_MP[1][5] * s5,
+        0,
+        1
+      );
+      const linB = clamp(
+        KM_MP[2][0] * s0 + KM_MP[2][1] * s1 + KM_MP[2][2] * s2 + KM_MP[2][3] * s3 + KM_MP[2][4] * s4 + KM_MP[2][5] * s5,
+        0,
+        1
+      );
+
+      const mixR = LIN_TO_SRGB[(linR * 1024 + 0.5) | 0];
+      const mixG = LIN_TO_SRGB[(linG * 1024 + 0.5) | 0];
+      const mixB = LIN_TO_SRGB[(linB * 1024 + 0.5) | 0];
+
+      if (origA <= 0.002) {
+        out[o4] = mixR;
+        out[o4 + 1] = mixG;
+        out[o4 + 2] = mixB;
+        out[o4 + 3] = clamp(Math.round(outA * 255), 0, 255);
+      } else {
+        const origPreR = srcRgba[o4] * origA;
+        const origPreG = srcRgba[o4 + 1] * origA;
+        const origPreB = srcRgba[o4 + 2] * origA;
+        const mixPreR = mixR * avgA;
+        const mixPreG = mixG * avgA;
+        const mixPreB = mixB * avgA;
+
+        out[o4] = clamp(Math.round((origPreR + (mixPreR - origPreR) * mixStr) / outA), 0, 255);
+        out[o4 + 1] = clamp(Math.round((origPreG + (mixPreG - origPreG) * mixStr) / outA), 0, 255);
+        out[o4 + 2] = clamp(Math.round((origPreB + (mixPreB - origPreB) * mixStr) / outA), 0, 255);
+        out[o4 + 3] = clamp(Math.round(outA * 255), 0, 255);
+      }
+    }
+  }
+
+  if (oilWet) {
+    const sHeight = new Float32Array(N);
+    const lipSpan = clamp(bandW * 0.065, 1.5, 3.2);
+    const hairScale = 1 / Math.max(1.4, bWidth * 0.85);
+    for (let y = minAy; y <= maxAy; y++) {
+      const gy = oy + y;
+      const row = y * W;
+      const ty = (gy & 127) * TILE;
+      for (let x = minAx; x <= maxAx; x++) {
+        const i = row + x;
+        const cov = covBuf[i];
+        const a = out[i * 4 + 3];
+        if (cov <= 0.02 || a <= 8) continue;
+        const gx = ox + x;
+        const sCoord = gx * cosP + gy * sinP;
+        const tCoord = -gx * sinP + gy * cosP;
+        const hairPrimary = snoise(tCoord * hairScale, sCoord * 0.016, seed + 613);
+        const hairFine = snoise(tCoord * hairScale * 2.2, sCoord * 0.038, seed + 623);
+        const tooth = BASE_TOOTH[ty + (gx & 127)];
+        const micro = snoise(gx * 0.42, gy * 0.42, seed + 631) * 0.16;
+        const bevel = sstep(-1.0, lipSpan, sd[i]);
+        sHeight[i] =
+          (0.18 + hairPrimary * 0.4 + hairFine * 0.22 + tooth * 0.2 + micro) *
+          bevel *
+          cov *
+          (a / 255);
+      }
+    }
+
+    const { lx, ly, lz, hx, hy, hz } = computeUnifiedWetLight(wetLightAngle);
+    const relief = clamp(2.1 + bandW * 0.018, 2.1, 3.5);
+
+    for (let y = minAy; y <= maxAy; y++) {
+      const row = y * W;
+      const gy = oy + y;
+      const ty = (gy & 127) * TILE;
+      const yU = y > 0 ? (y - 1) * W : row;
+      const yD = y < H - 1 ? (y + 1) * W : row;
+      for (let x = minAx; x <= maxAx; x++) {
+        const i = row + x;
+        if (covBuf[i] <= 0.02 || out[i * 4 + 3] <= 8) continue;
+        const gx = ox + x;
+        const hC = sHeight[i];
+        const hL = x > 0 ? sHeight[i - 1] : hC * 0.5;
+        const hR = x < W - 1 ? sHeight[i + 1] : hC * 0.5;
+        const hU = sHeight[yU + x];
+        const hD = sHeight[yD + x];
+        const nx = (hL - hR) * relief;
+        const ny = (hU - hD) * relief;
+        const invLen = 1 / Math.sqrt(nx * nx + ny * ny + 1);
+        const nnx = nx * invLen;
+        const nny = ny * invLen;
+        const nnz = invLen;
+        const nDotL = nnx * lx + nny * ly + nnz * lz;
+        const nDotH = nnx * hx + nny * hy + nnz * hz;
+        const shade = clamp(0.92 + 0.14 * nDotL, 0.87, 1.06);
+
+        const rx = gx * 0.8 - gy * 0.6;
+        const ry = gx * 0.6 + gy * 0.8;
+        const pMacro = snoise(rx * 0.016, ry * 0.016, seed + 709);
+        const pMeso = snoise(rx * 0.058, ry * 0.058, seed + 741);
+        const tooth = BASE_TOOTH[ty + (gx & 127)];
+        const wetPool = sstep(0.3, 0.72, pMacro * 0.55 + pMeso * 0.3 + hC * 0.18);
+        const microSparkle = sstep(0.3, 0.78, tooth * 0.62 + hC * 0.38);
+
+        let spec = 0;
+        if (nDotH > 0.38) {
+          const p2 = nDotH * nDotH;
+          const p4 = p2 * p2;
+          const p8 = p4 * p4;
+          const p24 = p8 * p8 * p8;
+          const p64 = p24 * p24 * p4;
+          const satinBloom = p8 * 0.11 * (0.35 + 0.65 * wetPool);
+          const toothGlint = (p24 * 0.22 + p64 * 0.32) * (0.28 + 0.72 * wetPool) * microSparkle;
+          spec = clamp(satinBloom + toothGlint, 0, 0.58);
+        }
+
+        const o4 = i * 4;
+        const r0 = clamp(out[o4] * shade, 0, 255);
+        const g0 = clamp(out[o4 + 1] * shade, 0, 255);
+        const b0 = clamp(out[o4 + 2] * shade, 0, 255);
+        out[o4] = clamp(Math.round(r0 + (244 - r0) * spec), 0, 255);
+        out[o4 + 1] = clamp(Math.round(g0 + (246 - g0) * spec), 0, 255);
+        out[o4 + 2] = clamp(Math.round(b0 + (243 - b0) * spec), 0, 255);
+      }
+    }
+  }
+
+  return { rgba: out, smudgeMask: covBuf };
+}
+
+export interface OilBrushParams {
+  mask: Uint8Array;
+  alphaMask: Float32Array | null;
+  dryMask: Float32Array | null;
+  flowX: Float32Array | null;
+  flowY: Float32Array | null;
+  acrossDist: Float32Array | null;
+  alongProg: Float32Array | null;
+  strokeLen?: number;
+  srcRgba?: Uint8ClampedArray | null;
+  W: number;
+  H: number;
+  ox: number;
+  oy: number;
+  fg: [number, number, number];
+  bandW: number;
+  bristleW: number;
+  edge: number;
+  dry: number;
+  cv: number;
+  wc?: number;
+  opacity?: number;
+  phi: number;
+  seed: number;
+  oilWet?: boolean;
+  globalCanvasWet?: boolean;
+  wetLightAngle?: number;
+  bristleVar?: number;
+  strokeVar?: number;
+}
+
+export function oilBrushPaint(p: OilBrushParams): Uint8Array {
+  const {
+    mask,
+    alphaMask,
+    dryMask,
+    flowX,
+    flowY,
+    acrossDist,
+    alongProg,
+    strokeLen,
+    srcRgba = null,
+    W,
+    H,
+    ox,
+    oy,
+    fg,
+    bandW,
+    bristleW,
+    edge,
+    dry,
+    cv,
+    wc = 0,
+    opacity = 1,
+    phi,
+    seed,
+    oilWet = false,
+    globalCanvasWet = false,
+    wetLightAngle = 0,
+    bristleVar = 0.38,
+    strokeVar = 0.25,
+  } = p;
+
+  const N = W * H;
+  const out = new Uint8Array(N * 4);
+  const heightBuf = new Float32Array(N);
+  const covBuf = new Float32Array(N);
+
+  const cosP = Math.cos(phi);
+  const sinP = Math.sin(phi);
+  const masterOp = clamp(opacity, 0.05, 1);
+  const baseDryN = clamp(dry, 0, 1);
+  const edgeN = clamp(edge, 0, 1);
+  const bWidth = Math.max(1.5, bristleW * 0.58);
+  const bFreq = clamp(bandW / bWidth, 6, 34);
+  const effectiveLen = Math.max(bandW * 2.5, strokeLen ?? bandW * 4);
+  const bVar = clamp(bristleVar, 0, 1);
+  const sVar = clamp(strokeVar, 0, 1);
+  const [rawH, rawS, rawL] = rgb2hsl(fg[0], fg[1], fg[2]);
+
+  // Per-stroke pigment batch variation (hue, saturation, lightness + gentle longitudinal drift)
+  const strokeRng = createRng((seed ^ 0x9e3779b9) >>> 0);
+  strokeRng();
+  strokeRng();
+  strokeRng();
+  const rHue = (strokeRng() - 0.5) * 2;
+  const rSat = (strokeRng() - 0.5) * 2;
+  const rVal = (strokeRng() - 0.5) * 2;
+  const rDrift = (strokeRng() - 0.5) * 2;
+  const hueDamp = clamp(rawS * 3.5 + 0.22, 0.22, 1);
+
+  const fH = ((rawH + rHue * sVar * 24 * hueDamp) % 360 + 360) % 360;
+  const fS = clamp(rawS + rSat * sVar * 0.18, 0, 1);
+  const fL = clamp(rawL + rVal * sVar * 0.12, 0.03, 0.97);
+  const [sBaseR, sBaseG, sBaseB] = hsl2rgb(fH, fS, fL);
+
+  // Precompute stroke-varied loaded fg Kubelka-Munk K/S
+  const fgLinR = SRGB_TO_LIN[clamp(Math.round(sBaseR), 0, 255)];
+  const fgLinG = SRGB_TO_LIN[clamp(Math.round(sBaseG), 0, 255)];
+  const fgLinB = SRGB_TO_LIN[clamp(Math.round(sBaseB), 0, 255)];
+  const fr0 = clamp(KM_M[0][0] * fgLinR + KM_M[0][1] * fgLinG + KM_M[0][2] * fgLinB, 0.008, 0.996);
+  const fr1 = clamp(KM_M[1][0] * fgLinR + KM_M[1][1] * fgLinG + KM_M[1][2] * fgLinB, 0.008, 0.996);
+  const fr2 = clamp(KM_M[2][0] * fgLinR + KM_M[2][1] * fgLinG + KM_M[2][2] * fgLinB, 0.008, 0.996);
+  const fr3 = clamp(KM_M[3][0] * fgLinR + KM_M[3][1] * fgLinG + KM_M[3][2] * fgLinB, 0.008, 0.996);
+  const fr4 = clamp(KM_M[4][0] * fgLinR + KM_M[4][1] * fgLinG + KM_M[4][2] * fgLinB, 0.008, 0.996);
+  const fr5 = clamp(KM_M[5][0] * fgLinR + KM_M[5][1] * fgLinG + KM_M[5][2] * fgLinB, 0.008, 0.996);
+  const fkm0 = ((1 - fr0) * (1 - fr0)) / (2 * fr0);
+  const fkm1 = ((1 - fr1) * (1 - fr1)) / (2 * fr1);
+  const fkm2 = ((1 - fr2) * (1 - fr2)) / (2 * fr2);
+  const fkm3 = ((1 - fr3) * (1 - fr3)) / (2 * fr3);
+  const fkm4 = ((1 - fr4) * (1 - fr4)) / (2 * fr4);
+  const fkm5 = ((1 - fr5) * (1 - fr5)) / (2 * fr5);
+
+  let minAx = W - 1;
+  let minAy = H - 1;
+  let maxAx = 0;
+  let maxAy = 0;
+
+  for (let y = 0; y < H; y++) {
+    const gy = oy + y;
+    const row = y * W;
+    const ty = (gy & 127) * TILE;
+    for (let x = 0; x < W; x++) {
+      const i = row + x;
+      const rawA = alphaMask ? alphaMask[i] : mask[i] ? 1 : 0;
+      if (rawA <= 0.015) continue;
+
+      const gx = ox + x;
+      const ux = flowX ? flowX[i] : cosP;
+      const uy = flowY ? flowY[i] : sinP;
+      const u = acrossDist ? acrossDist[i] : 0;
+      const absU = Math.abs(u);
+      const prog = alongProg ? alongProg[i] : 0.5;
+      const localDry = dryMask ? clamp(dryMask[i], 0, 1) : baseDryN;
+
+      // Smooth arc-length coordinate along the curved spine (zero tangent-rotation moire)
+      const sArc = prog * effectiveLen;
+      const uJit =
+        (snoise(u * 3.4, sArc * 0.012, seed + 17) - 0.5) * 0.12 +
+        (snoise(gx * 0.026, gy * 0.026, seed + 23) - 0.5) * 0.045;
+      const uWarp = u + uJit;
+      const bPos = uWarp * bFreq * 0.54;
+
+      // Non-periodic clumped hog-bristle bundles + sharp V-furrows + creamy split plateaus
+      const clumpRaw = snoise(bPos * 0.58, sArc * 0.0055, seed + 41);
+      const tuftRaw = snoise(bPos * 1.42 + clumpRaw * 0.72, sArc * 0.009, seed + 67);
+      const microHair = snoise(bPos * 3.35 + tuftRaw * 0.88, sArc * 0.022, seed + 97);
+      const foldRipple = snoise(sArc * 0.075 + tuftRaw * 1.35, bPos * 0.36, seed + 211);
+
+      const ridgeMain = sstep(0.12, 0.88, Math.pow(Math.max(0, 1 - Math.abs(tuftRaw * 2 - 1)), 0.68));
+      const ridgeFine = Math.pow(Math.max(0, 1 - Math.abs(microHair * 2 - 1)), 0.78);
+      const hairPrimary = clamp(clumpRaw * 0.34 + ridgeMain * 0.48 + ridgeFine * 0.18, 0, 1);
+      const hairFine = ridgeFine;
+      const hairStream = foldRipple;
+
+      // Organic scalloped impasto paint lip pushed out unevenly along brush sides
+      const rimSide = u >= 0 ? 3.7 : 8.9;
+      const rimCenter = 0.79 + (snoise(rimSide, sArc * 0.024, seed + 149) - 0.5) * 0.15;
+      const rimBlob = sstep(0.22, 0.86, snoise(u * 4.2 + 1.7, sArc * 0.032, seed + 163));
+      const rimDist = (absU - rimCenter) / 0.12;
+      const rimBead = Math.exp(-(rimDist * rimDist)) * (0.18 + 0.54 * rimBlob);
+      const centerBody = Math.sqrt(Math.max(0, 1 - absU * absU * 0.55));
+
+      // Ragged bristle-tipped silhouette breaking on sides, entry, and forked lift-off tail
+      const edgeTex = clumpRaw * 0.46 + tuftRaw * 0.36 + ridgeFine * 0.18;
+      const sideRagged = sstep(0.55, 1.0, absU) * (0.24 + 0.34 * edgeN);
+      const entryRagged = prog < 0.12 ? (1 - prog / 0.12) * 0.32 : 0;
+      const tailBreak = prog > 0.66 ? ((prog - 0.66) / 0.34) * 0.62 : 0;
+      const forkCut = clamp(localDry * 0.65 + tailBreak + sideRagged + entryRagged, 0, 0.94);
+
+      const edgeAlpha = sstep(0.08, 0.72, rawA - (1 - edgeTex) * (0.22 + 0.28 * edgeN));
+      const bristleMask = sstep(
+        forkCut * 0.52 - 0.06,
+        forkCut * 0.52 + 0.24,
+        hairPrimary * 0.64 + tuftRaw * 0.36
+      );
+
+      const tooth = BASE_TOOTH[ty + (gx & 127)];
+      const cov = clamp(edgeAlpha * bristleMask * masterOp, 0, 1);
+      if (cov <= 0.015) continue;
+
+      const edgeBevel = sstep(0.04, 0.42, edgeAlpha) * sstep(1.0, 0.82, absU);
+      const ridgeH =
+        (centerBody * 0.34 +
+          clumpRaw * 0.28 +
+          ridgeMain * 0.44 +
+          ridgeFine * 0.14 +
+          (foldRipple - 0.5) * 0.14 +
+          rimBead +
+          tooth * 0.08) *
+        edgeBevel *
+        (0.52 + 0.48 * bristleMask);
+
+      covBuf[i] = cov;
+      heightBuf[i] = Math.max(0, ridgeH);
+
+      if (x < minAx) minAx = x;
+      if (x > maxAx) maxAx = x;
+      if (y < minAy) minAy = y;
+      if (y > maxAy) maxAy = y;
+
+      // Pigment variation per stroke, per clumped bristle ribbon & warm-cool shift
+      let pR = clamp(Math.round(sBaseR), 0, 255);
+      let pG = clamp(Math.round(sBaseG), 0, 255);
+      let pB = clamp(Math.round(sBaseB), 0, 255);
+      if (cv > 0.01 || wc > 0.01 || bVar > 0.01 || sVar > 0.01) {
+        const vNoise = snoise(gx * 0.025, gy * 0.025, seed + 131) - 0.5;
+        const wcNoise = snoise(bPos * 0.45, sArc * 0.012, seed + 173) - 0.5;
+        const bristleH = (snoise(bPos * 1.1, sArc * 0.0045, seed + 311) - 0.5) * 2;
+        const bristleS = (snoise(bPos * 1.4, sArc * 0.0055, seed + 347) - 0.5) * 2;
+        const bristleL = (snoise(bPos * 1.7, sArc * 0.0065, seed + 383) - 0.5) * 2;
+
+        const hShift =
+          wc * 16 * wcNoise +
+          cv * 10 * vNoise +
+          bVar * (26 * bristleH + 7 * (hairFine - 0.5)) * hueDamp +
+          sVar * 13 * rDrift * (prog - 0.5) * hueDamp;
+        const sShift =
+          cv * 0.14 * (hairPrimary - 0.5) +
+          bVar * 0.24 * bristleS;
+        const lShift =
+          cv * 0.08 * (ridgeH - 0.65) +
+          bVar * (0.15 * bristleL + 0.055 * (hairStream - 0.5)) -
+          sVar * 0.05 * (prog - 0.35);
+        const [rr, gg, bb] = hsl2rgb(
+          fH + hShift,
+          clamp(fS + sShift, 0, 1),
+          clamp(fL + lShift, 0.03, 0.97)
+        );
+        pR = clamp(Math.round(rr), 0, 255);
+        pG = clamp(Math.round(gg), 0, 255);
+        pB = clamp(Math.round(bb), 0, 255);
+      }
+
+      // Wet-on-wet pigment pickup & Kubelka-Munk streaking from existing canvas paint
+      if (srcRgba) {
+        const lag = clamp(bandW * 0.34, 4, 28);
+        const sx0 = x;
+        const sy0 = y;
+        const sx1 = clamp(Math.round(x - ux * lag), 0, W - 1);
+        const sy1 = clamp(Math.round(y - uy * lag), 0, H - 1);
+        const sIdx0 = (sy0 * W + sx0) * 4;
+        const sIdx1 = (sy1 * W + sx1) * 4;
+        const a0 = srcRgba[sIdx0 + 3] / 255;
+        const a1 = srcRgba[sIdx1 + 3] / 255;
+
+        if (a0 > 0.04 || a1 > 0.04) {
+          // Grooves between bristles pick up more underlying wet paint; thick ridges carry loaded pigment
+          const groovePickup = clamp(0.14 + (1 - hairPrimary) * 0.34 + (1 - centerBody) * 0.12, 0.08, 0.52);
+          const pickW = groovePickup * clamp(a0 * 0.55 + a1 * 0.45, 0, 1) * (1 - localDry * 0.45);
+          if (pickW > 0.015) {
+            const uR = (srcRgba[sIdx0] * a0 * 0.55 + srcRgba[sIdx1] * a1 * 0.45) / Math.max(0.01, a0 * 0.55 + a1 * 0.45);
+            const uG = (srcRgba[sIdx0 + 1] * a0 * 0.55 + srcRgba[sIdx1 + 1] * a1 * 0.45) / Math.max(0.01, a0 * 0.55 + a1 * 0.45);
+            const uB = (srcRgba[sIdx0 + 2] * a0 * 0.55 + srcRgba[sIdx1 + 2] * a1 * 0.45) / Math.max(0.01, a0 * 0.55 + a1 * 0.45);
+
+            const ulr = SRGB_TO_LIN[clamp(Math.round(uR), 0, 255)];
+            const ulg = SRGB_TO_LIN[clamp(Math.round(uG), 0, 255)];
+            const ulb = SRGB_TO_LIN[clamp(Math.round(uB), 0, 255)];
+            const ur0 = clamp(KM_M[0][0] * ulr + KM_M[0][1] * ulg + KM_M[0][2] * ulb, 0.008, 0.996);
+            const ur1 = clamp(KM_M[1][0] * ulr + KM_M[1][1] * ulg + KM_M[1][2] * ulb, 0.008, 0.996);
+            const ur2 = clamp(KM_M[2][0] * ulr + KM_M[2][1] * ulg + KM_M[2][2] * ulb, 0.008, 0.996);
+            const ur3 = clamp(KM_M[3][0] * ulr + KM_M[3][1] * ulg + KM_M[3][2] * ulb, 0.008, 0.996);
+            const ur4 = clamp(KM_M[4][0] * ulr + KM_M[4][1] * ulg + KM_M[4][2] * ulb, 0.008, 0.996);
+            const ur5 = clamp(KM_M[5][0] * ulr + KM_M[5][1] * ulg + KM_M[5][2] * ulb, 0.008, 0.996);
+
+            const wF = 1 - pickW;
+            const m0 = fkm0 * wF + (((1 - ur0) * (1 - ur0)) / (2 * ur0)) * pickW;
+            const m1 = fkm1 * wF + (((1 - ur1) * (1 - ur1)) / (2 * ur1)) * pickW;
+            const m2 = fkm2 * wF + (((1 - ur2) * (1 - ur2)) / (2 * ur2)) * pickW;
+            const m3 = fkm3 * wF + (((1 - ur3) * (1 - ur3)) / (2 * ur3)) * pickW;
+            const m4 = fkm4 * wF + (((1 - ur4) * (1 - ur4)) / (2 * ur4)) * pickW;
+            const m5 = fkm5 * wF + (((1 - ur5) * (1 - ur5)) / (2 * ur5)) * pickW;
+
+            const s0 = 1 + m0 - Math.sqrt(m0 * m0 + 2 * m0);
+            const s1 = 1 + m1 - Math.sqrt(m1 * m1 + 2 * m1);
+            const s2 = 1 + m2 - Math.sqrt(m2 * m2 + 2 * m2);
+            const s3 = 1 + m3 - Math.sqrt(m3 * m3 + 2 * m3);
+            const s4 = 1 + m4 - Math.sqrt(m4 * m4 + 2 * m4);
+            const s5 = 1 + m5 - Math.sqrt(m5 * m5 + 2 * m5);
+
+            const linR = clamp(KM_MP[0][0] * s0 + KM_MP[0][1] * s1 + KM_MP[0][2] * s2 + KM_MP[0][3] * s3 + KM_MP[0][4] * s4 + KM_MP[0][5] * s5, 0, 1);
+            const linG = clamp(KM_MP[1][0] * s0 + KM_MP[1][1] * s1 + KM_MP[1][2] * s2 + KM_MP[1][3] * s3 + KM_MP[1][4] * s4 + KM_MP[1][5] * s5, 0, 1);
+            const linB = clamp(KM_MP[2][0] * s0 + KM_MP[2][1] * s1 + KM_MP[2][2] * s2 + KM_MP[2][3] * s3 + KM_MP[2][4] * s4 + KM_MP[2][5] * s5, 0, 1);
+
+            const kmR = LIN_TO_SRGB[(linR * 1024 + 0.5) | 0];
+            const kmG = LIN_TO_SRGB[(linG * 1024 + 0.5) | 0];
+            const kmB = LIN_TO_SRGB[(linB * 1024 + 0.5) | 0];
+            pR = clamp(Math.round(pR * wF + kmR * pickW), 0, 255);
+            pG = clamp(Math.round(pG * wF + kmG * pickW), 0, 255);
+            pB = clamp(Math.round(pB * wF + kmB * pickW), 0, 255);
+          }
+        }
+      }
+
+      const o4 = i * 4;
+      out[o4] = pR;
+      out[o4 + 1] = pG;
+      out[o4 + 2] = pB;
+      out[o4 + 3] = clamp(Math.round(cov * 255), 0, 255);
+    }
+  }
+
+  if (minAx > maxAx || minAy > maxAy) {
+    return out;
+  }
+
+  if (globalCanvasWet) {
+    // Global Canvas Wet mode: Oil Brush loses its personal light direction (wetLightAngle)
+    // and applies only neutral (non-directional) ambient furrow micro-contrast so global
+    // Canvas Wet lighting illuminates every bristle ridge purely from the global canvas light.
+    for (let y = minAy; y <= maxAy; y++) {
+      const row = y * W;
+      for (let x = minAx; x <= maxAx; x++) {
+        const i = row + x;
+        const o4 = i * 4;
+        if (out[o4 + 3] <= 6) continue;
+        const hC = heightBuf[i];
+        const ambient = clamp(0.93 + 0.13 * (hC - 0.55), 0.86, 1.07);
+        out[o4] = clamp(Math.round(out[o4] * ambient), 0, 255);
+        out[o4 + 1] = clamp(Math.round(out[o4 + 1] * ambient), 0, 255);
+        out[o4 + 2] = clamp(Math.round(out[o4 + 2] * ambient), 0, 255);
+      }
+    }
+    return out;
+  }
+
+  // Unified Top-Lit / User-Directed Impasto 3D Shading & Wet Specular Ridges
+  const { lx, ly, lz, hx, hy, hz } = computeUnifiedWetLight(wetLightAngle);
+  const relief = clamp(2.8 + bandW * 0.028 + (oilWet ? 0.65 : 0), 2.8, 5.4);
+  const glossGain = oilWet ? 1.18 : 1.0;
+
+  for (let y = minAy; y <= maxAy; y++) {
+    const row = y * W;
+    const gy = oy + y;
+    const ty = (gy & 127) * TILE;
+    const yU = y > 0 ? (y - 1) * W : row;
+    const yD = y < H - 1 ? (y + 1) * W : row;
+    for (let x = minAx; x <= maxAx; x++) {
+      const i = row + x;
+      const o4 = i * 4;
+      if (out[o4 + 3] <= 6) continue;
+
+      const gx = ox + x;
+      const hC = heightBuf[i];
+      const hL = x > 0 ? heightBuf[i - 1] : hC * 0.45;
+      const hR = x < W - 1 ? heightBuf[i + 1] : hC * 0.45;
+      const hU = heightBuf[yU + x];
+      const hD = heightBuf[yD + x];
+
+      const nx = (hL - hR) * relief;
+      const ny = (hU - hD) * relief;
+      const invLen = 1 / Math.sqrt(nx * nx + ny * ny + 1);
+      const nnx = nx * invLen;
+      const nny = ny * invLen;
+      const nnz = invLen;
+
+      const nDotL = nnx * lx + nny * ly + nnz * lz;
+      const nDotH = nnx * hx + nny * hy + nnz * hz;
+
+      // Sculptural groove shadows & ridge diffuse illumination
+      const shade = clamp(0.86 + 0.22 * nDotL, 0.78, 1.09);
+
+      const rx = gx * 0.8 - gy * 0.6;
+      const ry = gx * 0.6 + gy * 0.8;
+      const pMacro = snoise(rx * 0.018, ry * 0.018, seed + 701);
+      const pMeso = snoise(rx * 0.06, ry * 0.06, seed + 733);
+      const tooth = BASE_TOOTH[ty + (gx & 127)];
+      const wetPool = sstep(0.24, 0.74, pMacro * 0.5 + pMeso * 0.28 + hC * 0.26);
+      const microSparkle = sstep(0.26, 0.78, tooth * 0.45 + hC * 0.55);
+
+      let spec = 0;
+      if (nDotH > 0.34) {
+        const p2 = nDotH * nDotH;
+        const p4 = p2 * p2;
+        const p8 = p4 * p4;
+        const p24 = p8 * p8 * p8;
+        const p64 = p24 * p24 * p4;
+        const satinBloom = p8 * 0.15 * (0.4 + 0.6 * wetPool);
+        const ridgeGlint = (p24 * 0.3 + p64 * 0.45) * (0.32 + 0.68 * wetPool) * microSparkle;
+        spec = clamp((satinBloom + ridgeGlint) * glossGain, 0, 0.72);
+      }
+
+      const r0 = clamp(out[o4] * shade, 0, 255);
+      const g0 = clamp(out[o4 + 1] * shade, 0, 255);
+      const b0 = clamp(out[o4 + 2] * shade, 0, 255);
+
+      out[o4] = clamp(Math.round(r0 + (246 - r0) * spec), 0, 255);
+      out[o4 + 1] = clamp(Math.round(g0 + (248 - g0) * spec), 0, 255);
+      out[o4 + 2] = clamp(Math.round(b0 + (245 - b0) * spec), 0, 255);
+    }
+  }
+
+  return out;
+}
+
+/**
+ * Pro Mode: Each lasso silhouette is painted as ONE continuous, unified flat-chisel brush sweep
+ * inspired by alla-prima plein-air gouache/oil brushwork — coherent curved hog-bristle bundles
+ * spanning the entire shape, crisp graphic sides, notched comb-rake entry & lift-off tail,
+ * longitudinal dry-brush skips, and palette-loaded streaky pigment variation.
+ */
+export function proLassoPaint(p: PaintParams): Uint8Array {
+  const {
+    mask,
+    alphaMask = null,
+    dryMask = null,
+    W,
+    H,
+    ox,
+    oy,
+    fg,
+    bandW,
+    bristleW,
+    edge,
+    dry,
+    cv,
+    wc = 0,
+    blur = 0,
+    wobble = 0,
+    curve = 0.25,
+    opacity = 1,
+    phi,
+    seed,
+    oilWet = false,
+    wetLightAngle = 0,
+  } = p;
+
+  // Unified colour variation (same shared Bristle / Stroke sliders as every other tool)
+  const { stroke: cvS, bristle: cvB } = resolveColourVariation(cv, p.bristleVar, p.strokeVar);
+
+  const N = W * H;
+  const out = new Uint8Array(N * 4);
+  const masterOp = clamp(opacity, 0, 1);
+  if (masterOp <= 0.002) return out;
+
+  const dirX = Math.cos(phi);
+  const dirY = Math.sin(phi);
+  const perpX = -dirY;
+  const perpY = dirX;
+
+  const edgeN = clamp(edge, 0, 1);
+  const dryN = clamp(dry, 0, 1);
+  const crv = clamp(curve, 0, 1);
+  const hasBlur = blur > 0.5;
+  const blurSpan = blur * 0.65;
+
+  // Compute SDF of the lasso shape
+  const seedA = alphaMask ? new Float32Array(alphaMask) : null;
+  const seedD = dryMask ? new Float32Array(dryMask) : null;
+  const sd = chamfer(mask, W, H, 0);
+  {
+    const dOut = chamfer(mask, W, H, 1, seedA, seedD);
+    for (let i = 0; i < N; i++) {
+      sd[i] = mask[i] ? sd[i] - 0.5 : -(dOut[i] - 0.5);
+    }
+  }
+
+  // Measure shape projected bounds along stroke direction (dirX, dirY) and width (perpX, perpY)
+  let uMin = Infinity;
+  let uMax = -Infinity;
+  let vMin = Infinity;
+  let vMax = -Infinity;
+  let hasMask = false;
+  for (let y = 0; y < H; y++) {
+    const row = y * W;
+    for (let x = 0; x < W; x++) {
+      if (!mask[row + x]) continue;
+      hasMask = true;
+      const gx = ox + x;
+      const gy = oy + y;
+      const u = gx * dirX + gy * dirY;
+      const v = gx * perpX + gy * perpY;
+      if (u < uMin) uMin = u;
+      if (u > uMax) uMax = u;
+      if (v < vMin) vMin = v;
+      if (v > vMax) vMax = v;
+    }
+  }
+  if (!hasMask) return out;
+
+  const uLen = Math.max(12, uMax - uMin);
+  const vLen = Math.max(8, vMax - vMin);
+  const uMid = (uMin + uMax) * 0.5;
+  const vMid = (vMin + vMax) * 0.5;
+
+  // Scale bristle width organically to work cleanly on both narrow palm trunks and wide sky washes
+  const shapeScale = clamp(Math.min(bandW * 0.85, vLen * 0.45), 10, 140);
+  const strandW = clamp(bristleW * 0.72 + Math.min(shapeScale, vLen) * 0.022, 1.9, 12.5);
+  const rakeReach = clamp(Math.min(shapeScale * 0.78, uLen * 0.24) * (0.28 + 0.72 * edgeN), 5, 36);
+  const sideJitterAmp = clamp(strandW * (0.45 + 0.9 * edgeN), 1.5, 9);
+  const wobAmp = wobble > 0 ? wobble * 1.15 : 0;
+  const outer = rakeReach + wobAmp + blurSpan + 10;
+
+  const curveSign = hash(seed, 31, 47) < 0.5 ? 1 : -1;
+  const bendAmt = crv * curveSign * Math.min(vLen * 0.26, uLen * 0.13);
+  const strandPhase = hash(seed, 59, 83) * 24;
+
+  const toothOffX = (seed >>> 0) & 127;
+  const toothOffY = (seed >>> 7) & 127;
+
+  // Loaded brush color base + subtle warm/cool batch shift
+  const [H0, S0, L0] = rgb2hsl(fg[0], fg[1], fg[2]);
+  const hueDamp = clamp(S0 * 3.5 + 0.22, 0.22, 1);
+  // Per-stroke batch shift -> shared Stroke slider
+  const batchHue = (hash(seed, 101, 211) - 0.5) * 2 * cvS * 8 * hueDamp;
+  const baseH = ((H0 + batchHue) % 360 + 360) % 360;
+  const baseS = clamp(S0 + (hash(seed, 107, 223) - 0.5) * cvS * 0.08, 0, 1);
+  const baseL = clamp(L0 + (hash(seed, 113, 239) - 0.5) * cvS * 0.06, 0.03, 0.97);
+
+  const heightBuf = oilWet ? new Float32Array(N) : null;
+  let minAx = W - 1;
+  let minAy = H - 1;
+  let maxAx = 0;
+  let maxAy = 0;
+
+  for (let y = 0; y < H; y++) {
+    const row = y * W;
+    const gy = oy + y;
+    const ty = ((gy + toothOffY) & 127) * TILE;
+    const ym = y > 1 ? y - 2 : 0;
+    const yp = y < H - 2 ? y + 2 : H - 1;
+
+    for (let x = 0; x < W; x++) {
+      const i = row + x;
+      const s = sd[i];
+      if (s < -outer) continue;
+
+      const gx = ox + x;
+      const uRel = gx * dirX + gy * dirY - uMid;
+      const vRel = gx * perpX + gy * perpY - vMid;
+      const uNorm = clamp(uRel / (uLen * 0.5), -1.35, 1.35);
+      const uProg = clamp((uRel + uLen * 0.5) / uLen, 0, 1);
+
+      // Single continuous curved flat-brush sweep across the entire lasso shape
+      const vCurved = vRel + bendAmt * (uNorm * uNorm - 0.33);
+      const vNormCoord = vCurved / strandW + strandPhase;
+      const vCoord =
+        vNormCoord + (snoise(vNormCoord * 0.22, uProg * 1.35, seed + 53) - 0.5) * 0.65;
+
+      // Coherent multi-scale hog-bristle tracks spanning the whole lasso uninterrupted
+      const tuftBand = snoise(vCoord * 0.24, uProg * 0.45, seed + 101);
+      const coarseRib = snoise(vCoord * 0.78 + tuftBand * 0.62, uProg * 0.65, seed + 149);
+      const fineRib = snoise(vCoord * 2.15 + coarseRib * 0.85, uProg * 1.15, seed + 197);
+
+      const ridgeCoarse = sstep(0.12, 0.88, Math.pow(Math.max(0, 1 - Math.abs(coarseRib * 2 - 1)), 0.68));
+      const ridgeFine = Math.pow(Math.max(0, 1 - Math.abs(fineRib * 2 - 1)), 0.78);
+      const hairStrength = clamp(tuftBand * 0.34 + ridgeCoarse * 0.46 + ridgeFine * 0.2, 0, 1);
+
+      // Determine whether pixel boundary is entry edge, exit lift-off tail, or graphic lateral side
+      const xm = x > 1 ? x - 2 : 0;
+      const xp = x < W - 2 ? x + 2 : W - 1;
+      const nx = sd[row + xp] - sd[row + xm];
+      const ny = sd[yp * W + x] - sd[ym * W + x];
+      const nLen = Math.sqrt(nx * nx + ny * ny) || 1;
+      const inDotDir = (nx * dirX + ny * dirY) / nLen; // +1 at entry end, -1 at exit tail
+      const endAlign = Math.abs(inDotDir);
+      const endAlignSq = endAlign * endAlign;
+
+      // Comb-rake bristles at entry & exit ends, sharper chiseled edge on sides
+      const tailBias = inDotDir < 0 ? 1.0 : 0.58;
+      const bristleRakeNoise =
+        (tuftBand - 0.46) * 0.95 + (ridgeCoarse - 0.45) * 0.72 + (ridgeFine - 0.48) * 0.48;
+      const endShift = bristleRakeNoise * rakeReach * tailBias;
+      const sideShift = ((coarseRib - 0.5) * 0.7 + (fineRib - 0.5) * 0.45) * sideJitterAmp;
+      const wob =
+        wobAmp > 0
+          ? wobAmp *
+            (0.45 * Math.sin(uRel * 0.045 + vCurved * 0.02 + seed) +
+              0.75 * (snoise(gx * 0.04, gy * 0.04, seed + 17) - 0.5))
+          : 0;
+
+      const sEdge = s + wob + sideShift * (1 - endAlignSq) + endShift * endAlignSq;
+      const edgeCov = hasBlur ? sstep(-blurSpan, blurSpan, sEdge) : sstep(-1.15, 0.95, sEdge);
+      if (edgeCov <= 0.01) continue;
+
+      const tooth = BASE_TOOTH[ty + ((gx + toothOffX) & 127)];
+
+      // Forked bristle separation right in the extended comb-rake tail/entry margin
+      let cov = edgeCov;
+      if (sEdge < rakeReach * 0.65 && edgeN > 0.08) {
+        const outerProximity = clamp(1 - sEdge / Math.max(2, rakeReach * 0.65), 0, 1);
+        const forkGate = outerProximity * (0.28 + 0.55 * endAlignSq) * (0.45 + 0.55 * edgeN);
+        const hairSplit = sstep(forkGate * 0.68 - 0.08, forkGate * 0.68 + 0.24, hairStrength * 0.72 + ridgeFine * 0.28);
+        cov *= 1 - outerProximity * (1 - hairSplit) * (0.55 + 0.35 * endAlignSq);
+      }
+
+      // Directional dry-brush splits along continuous bristle grooves
+      const pxDry = seedD ? clamp(seedD[i], 0, 1) : dryN;
+      if (pxDry > 0.04) {
+        const tailDeplete = uProg > 0.48 ? ((uProg - 0.48) / 0.52) * 0.22 * pxDry : 0;
+        const rimDry = s < shapeScale * 0.32 ? (1 - clamp(s / Math.max(2, shapeScale * 0.32), 0, 1)) * 0.14 * pxDry : 0;
+        const dryLo = clamp(Math.pow(pxDry, 0.92) * 0.78 - 0.16, -0.15, 0.88);
+        const dryHi = dryLo + clamp(0.32 - 0.16 * pxDry, 0.1, 0.32);
+        const drySig = tooth * 0.44 + hairStrength * 0.56 - tailDeplete - rimDry;
+        const dryGate = sstep(dryLo, dryHi, drySig);
+        cov *= dryGate;
+      }
+
+      if (seedA) cov *= seedA[i];
+      cov = clamp(cov * masterOp, 0, 1);
+      if (cov <= 0.01) continue;
+
+      if (x < minAx) minAx = x;
+      if (x > maxAx) maxAx = x;
+      if (y < minAy) minAy = y;
+      if (y > maxAy) maxAy = y;
+
+      // Streaky loaded multi-pigment ribbons running uninterrupted from start to finish of the lasso
+      const hueNoise = (snoise(vCoord * 0.34, uProg * 0.42, seed + 251) - 0.5) * 2;
+      const valNoise = (snoise(vCoord * 0.48, uProg * 0.48, seed + 283) - 0.5) * 2;
+      const satNoise = (snoise(vCoord * 0.42, uProg * 0.38, seed + 317) - 0.5) * 2;
+
+      // Streaky ribbons -> shared Bristle slider
+      const hShift = (wc * 20 * hueNoise + cvB * 9 * valNoise) * hueDamp;
+      const sShift = cvB * 0.16 * satNoise + wc * 0.07 * hueNoise;
+      const lShift =
+        cvB * (0.14 * valNoise + 0.065 * (hairStrength - 0.5)) -
+        pxDry * 0.035 * uProg;
+
+      let [pr, pg, pb] = hsl2rgb(
+        baseH + hShift,
+        clamp(baseS + sShift, 0, 1),
+        clamp(baseL + lShift, 0.03, 0.97)
+      );
+
+      // Subtle paper tooth & loaded paint rim along graphic chisel perimeter
+      const edgeD = (sEdge - 2.2) / 2.2;
+      const edgeBead = Math.exp(-(edgeD * edgeD)) * (1 - endAlignSq * 0.65);
+      const toothShade = 1 + (tooth - 0.5) * (0.045 + 0.08 * pxDry) + edgeBead * 0.045;
+      pr = clamp(Math.round(pr * toothShade), 0, 255);
+      pg = clamp(Math.round(pg * toothShade), 0, 255);
+      pb = clamp(Math.round(pb * toothShade), 0, 255);
+
+      const o4 = i * 4;
+      out[o4] = pr;
+      out[o4 + 1] = pg;
+      out[o4 + 2] = pb;
+      out[o4 + 3] = clamp(Math.round(cov * 255), 0, 255);
+
+      if (heightBuf) {
+        const bevel = sstep(-0.8, 3.2, sEdge);
+        heightBuf[i] = Math.max(
+          0,
+          (0.24 + hairStrength * 0.54 + ridgeFine * 0.14 + edgeBead * 0.22 + tooth * 0.1) * bevel * cov
+        );
+      }
+    }
+  }
+
+  if (maxAx < minAx || maxAy < minAy) return out;
+
+  // Unified Studio-Lit Oil Wet Impasto Sheen when Oil Wet is enabled on Pro Mode Lasso
+  if (heightBuf) {
+    const { lx, ly, lz, hx, hy, hz } = computeUnifiedWetLight(wetLightAngle);
+    const relief = clamp(2.4 + bandW * 0.02, 2.4, 4.2);
+
+    for (let y = minAy; y <= maxAy; y++) {
+      const row = y * W;
+      const gy = oy + y;
+      const ty = ((gy + toothOffY) & 127) * TILE;
+      const yU = y > 0 ? (y - 1) * W : row;
+      const yD = y < H - 1 ? (y + 1) * W : row;
+      for (let x = minAx; x <= maxAx; x++) {
+        const i = row + x;
+        const o4 = i * 4;
+        if (out[o4 + 3] <= 8) continue;
+
+        const gx = ox + x;
+        const hC = heightBuf[i];
+        const hL = x > 0 ? heightBuf[i - 1] : hC * 0.5;
+        const hR = x < W - 1 ? heightBuf[i + 1] : hC * 0.5;
+        const hU = heightBuf[yU + x];
+        const hD = heightBuf[yD + x];
+
+        const nx = (hL - hR) * relief;
+        const ny = (hU - hD) * relief;
+        const invLen = 1 / Math.sqrt(nx * nx + ny * ny + 1);
+        const nnx = nx * invLen;
+        const nny = ny * invLen;
+        const nnz = invLen;
+
+        const nDotL = nnx * lx + nny * ly + nnz * lz;
+        const nDotH = nnx * hx + nny * hy + nnz * hz;
+        const shade = clamp(0.9 + 0.17 * nDotL, 0.84, 1.08);
+
+        const rx = gx * 0.8 - gy * 0.6;
+        const ry = gx * 0.6 + gy * 0.8;
+        const pMacro = snoise(rx * 0.016, ry * 0.016, seed + 701);
+        const pMeso = snoise(rx * 0.058, ry * 0.058, seed + 733);
+        const tooth = BASE_TOOTH[ty + ((gx + toothOffX) & 127)];
+        const wetPool = sstep(0.28, 0.72, pMacro * 0.54 + pMeso * 0.28 + hC * 0.22);
+        const microSparkle = sstep(0.28, 0.78, tooth * 0.55 + hC * 0.45);
+
+        let spec = 0;
+        if (nDotH > 0.36) {
+          const p2 = nDotH * nDotH;
+          const p4 = p2 * p2;
+          const p8 = p4 * p4;
+          const p24 = p8 * p8 * p8;
+          const p64 = p24 * p24 * p4;
+          const satinBloom = p8 * 0.13 * (0.35 + 0.65 * wetPool);
+          const toothGlint = (p24 * 0.26 + p64 * 0.36) * (0.3 + 0.7 * wetPool) * microSparkle;
+          spec = clamp(satinBloom + toothGlint, 0, 0.65);
+        }
+
+        const r0 = clamp(out[o4] * shade, 0, 255);
+        const g0 = clamp(out[o4 + 1] * shade, 0, 255);
+        const b0 = clamp(out[o4 + 2] * shade, 0, 255);
+
+        out[o4] = clamp(Math.round(r0 + (245 - r0) * spec), 0, 255);
+        out[o4 + 1] = clamp(Math.round(g0 + (247 - g0) * spec), 0, 255);
+        out[o4 + 2] = clamp(Math.round(b0 + (244 - b0) * spec), 0, 255);
+      }
+    }
+  }
+
+  return out;
+}
+
+
