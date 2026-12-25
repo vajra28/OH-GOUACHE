@@ -25,29 +25,6 @@ export type ToolId =
 
 export type StudioCategory = 'all' | 'edge' | 'brush' | 'paint' | 'spen' | 'layers';
 
-export type PencilDoubleTapAction =
-  | 'smudge'
-  | 'lassoBrush'
-  | 'cyclePaint'
-  | 'eraser'
-  | 'oilBrush'
-  | 'fanBrush'
-  | 'washBrush'
-  | 'watercolorBrush'
-  | 'eyedropper';
-
-export const PENCIL_DOUBLE_TAP_ACTIONS: Array<{ id: PencilDoubleTapAction; label: string }> = [
-  { id: 'smudge', label: 'Smudge' },
-  { id: 'lassoBrush', label: 'Lasso / Brush' },
-  { id: 'cyclePaint', label: 'Cycle Paint' },
-  { id: 'eraser', label: 'Eraser' },
-  { id: 'oilBrush', label: 'Oil' },
-  { id: 'fanBrush', label: 'Fan' },
-  { id: 'washBrush', label: 'Wash' },
-  { id: 'watercolorBrush', label: 'Water' },
-  { id: 'eyedropper', label: 'Eyedropper' },
-];
-
 export type PureNoisePreset = 'stipple' | 'charcoal' | 'spray' | 'diagonal' | 'spatter';
 
 export const PURE_NOISE_PRESETS: Array<{ id: PureNoisePreset; label: string }> = [
@@ -616,11 +593,6 @@ export interface BrushSettings {
   edgeJitterSpacing: number;
   sPenOnly: boolean;
   wacomEraserTip: boolean;
-  pencilDoubleTapEnabled: boolean;
-  pencilDoubleTapAction: PencilDoubleTapAction;
-  pencilTipDoubleTap: boolean;
-  pencilTiltBrushEdges: boolean;
-  pencilTiltStrength: number;
   touchColorPick: boolean;
   colorPickDelayMs: number;
   pressureSize: number;
@@ -748,11 +720,6 @@ export const DEFAULT_SETTINGS: BrushSettings = {
   edgeJitterSpacing: 45,
   sPenOnly: false,
   wacomEraserTip: false,
-  pencilDoubleTapEnabled: false,
-  pencilDoubleTapAction: 'smudge',
-  pencilTipDoubleTap: false,
-  pencilTiltBrushEdges: true,
-  pencilTiltStrength: 75,
   touchColorPick: false,
   colorPickDelayMs: 850,
   pressureSize: 80,

@@ -1007,72 +1007,6 @@ export function buildSelectionMask(
   };
 }
 
-interface StrokeTiltField {
-  anyTilted: boolean;
-  maxAmt: number;
-  strengthN: number;
-  ptAmt: Float32Array | null;
-  ptAz: Float32Array | null;
-}
-
-function computePointTiltRaw(pt: StrokePoint): { flatness: number; az: number } {
-  const tx = typeof pt.tiltX === 'number' && Number.isFinite(pt.tiltX) ? pt.tiltX : 0;
-  const ty = typeof pt.tiltY === 'number' && Number.isFinite(pt.tiltY) ? pt.tiltY : 0;
-  const hasAlt = typeof pt.altitudeAngle === 'number' && Number.isFinite(pt.altitudeAngle);
-  if (!hasAlt && Math.abs(tx) < 0.01 && Math.abs(ty) < 0.01) {
-    return { flatness: 0, az: 0 };
-  }
-  const alt = hasAlt
-    ? clamp(pt.altitudeAngle as number, 0, Math.PI * 0.5)
-    : Math.atan2(
-        1,
-        Math.hypot(
-          Math.tan(clamp(tx, -89, 89) * (Math.PI / 180)),
-          Math.tan(clamp(ty, -89, 89) * (Math.PI / 180))
-        )
-      );
-  const flatness = clamp((Math.PI * 0.5 - alt - 0.14) / (Math.PI * 0.36), 0, 1);
-  const az =
-    typeof pt.azimuthAngle === 'number' && Number.isFinite(pt.azimuthAngle)
-      ? ((pt.azimuthAngle % (Math.PI * 2)) + Math.PI * 2) % (Math.PI * 2)
-      : Math.atan2(ty, tx);
-  return { flatness, az };
-}
-
-function computeStrokeTiltField(points: StrokePoint[], settings: BrushSettings): StrokeTiltField {
-  if (settings.pencilTiltBrushEdges === false) {
-    return { anyTilted: false, maxAmt: 0, strengthN: 0, ptAmt: null, ptAz: null };
-  }
-  const strengthN = clamp((settings.pencilTiltStrength ?? 75) / 100, 0, 1);
-  if (strengthN <= 0.005 || points.length === 0) {
-    return { anyTilted: false, maxAmt: 0, strengthN: 0, ptAmt: null, ptAz: null };
-  }
-  let maxFlat = 0;
-  const n = points.length;
-  for (let i = 0; i < n; i++) {
-    const r = computePointTiltRaw(points[i]);
-    if (r.flatness > maxFlat) maxFlat = r.flatness;
-  }
-  if (maxFlat <= 0.04) {
-    return { anyTilted: false, maxAmt: 0, strengthN, ptAmt: null, ptAz: null };
-  }
-  const ptAmt = new Float32Array(n);
-  const ptAz = new Float32Array(n);
-  for (let i = 0; i < n; i++) {
-    const r = computePointTiltRaw(points[i]);
-    ptAmt[i] = r.flatness > 0.04 ? r.flatness * strengthN : 0;
-    ptAz[i] = r.az;
-  }
-  return { anyTilted: true, maxAmt: maxFlat * strengthN, strengthN, ptAmt, ptAz };
-}
-
-function lerpAzimuthRad(a: number, b: number, t: number): number {
-  let d = b - a;
-  while (d > Math.PI) d -= Math.PI * 2;
-  while (d < -Math.PI) d += Math.PI * 2;
-  return a + d * t;
-}
-
 export function buildBrushStrokeMask(
   points: StrokePoint[],
   docW: number,
@@ -1140,8 +1074,6 @@ export function buildBrushStrokeMask(
     ? Math.ceil(jitNorm * (14 + Math.min(38, bandW * 0.45)) * 1.45 + 6)
     : 0;
   const isSpecializedBrush = Boolean(settings.oilMix || settings.washMode || settings.gouachePro);
-  const tiltInfo = computeStrokeTiltField(points, settings);
-  const tiltPad = tiltInfo.anyTilted ? Math.ceil(baseRadius * tiltInfo.maxAmt * 1.15 + 6) : 0;
   const P = Math.ceil(
     baseRadius +
       (isSpecializedBrush
@@ -1150,7 +1082,6 @@ export function buildBrushStrokeMask(
       8 +
       smudgePad +
       jitterPad +
-      tiltPad +
       settings.wobble * 1.3 +
       settings.blur * 0.95 +
       maxFadeR * 0.85
@@ -1167,7 +1098,7 @@ export function buildBrushStrokeMask(
   const N = W * H;
   const alphaMask = new Float32Array(N);
   const strokeHasPressure = pointsHaveRealPressure(points);
-  const hasPressureDry = (pDryAmt > 0.01 && strokeHasPressure) || tiltInfo.anyTilted;
+  const hasPressureDry = pDryAmt > 0.01 && strokeHasPressure;
   const hasPressureOp = settings.pressureOpacity > 0.5 && strokeHasPressure;
   const dryMask = hasPressureDry ? new Float32Array(N).fill(baseDry) : null;
   const bestDryDist2 = hasPressureDry ? new Float32Array(N).fill(1e12) : null;
@@ -1197,14 +1128,7 @@ export function buildBrushStrokeMask(
     );
     const lx = points[0].x - ox;
     const ly = points[0].y - oy;
-    const t0Amt = tiltInfo.anyTilted && tiltInfo.ptAmt ? tiltInfo.ptAmt[0] : 0;
-    const t0Az = tiltInfo.anyTilted && tiltInfo.ptAz ? tiltInfo.ptAz[0] : 0;
-    const t0ScaleBroad = 1 + t0Amt * 1.02;
-    const t0ScaleThin = Math.max(0.58, 1 - t0Amt * 0.26);
-    const t0Cos = Math.cos(t0Az);
-    const t0Sin = Math.sin(t0Az);
-    const rMax = r * t0ScaleBroad;
-    const rPad = rMax + 1.5;
+    const rPad = r + 1.5;
     const rPad2 = rPad * rPad;
     const aaHalf = Math.min(0.75, Math.max(0.35, r * 0.45));
     const rInner = Math.max(0, r - aaHalf);
@@ -1215,7 +1139,7 @@ export function buildBrushStrokeMask(
     const sx1 = Math.min(W - 1, Math.ceil(lx + rPad));
     const sy0 = Math.max(0, Math.floor(ly - rPad));
     const sy1 = Math.min(H - 1, Math.ceil(ly + rPad));
-    const invR = 1 / Math.max(1, rMax);
+    const invR = 1 / Math.max(1, r);
 
     for (let y = sy0; y <= sy1; y++) {
       const dy = y - ly;
@@ -1223,17 +1147,7 @@ export function buildBrushStrokeMask(
       const row = y * W;
       for (let x = sx0; x <= sx1; x++) {
         const dx = x - lx;
-        let d2: number;
-        let effHeelDry = targetDry;
-        if (t0Amt > 0.01) {
-          const du = (dx * t0Cos + dy * t0Sin) / t0ScaleThin;
-          const dv = (-dx * t0Sin + dy * t0Cos) / t0ScaleBroad;
-          d2 = du * du + dv * dv;
-          const heelFactor = clamp(Math.abs(dv) / Math.max(1, r), 0, 1);
-          effHeelDry = clamp(targetDry + t0Amt * (0.08 + heelFactor * 0.24), 0, 1);
-        } else {
-          d2 = dx * dx + dy2;
-        }
+        const d2 = dx * dx + dy2;
         if (d2 > rPad2) continue;
         const cov = d2 <= rInner2 ? 1 : clamp((rOuter - Math.sqrt(d2)) * invAaSpan, 0, 1);
         const idx = row + x;
@@ -1254,7 +1168,7 @@ export function buildBrushStrokeMask(
         }
         if (dryMask && bestDryDist2 && cov > 0.03 && d2 <= bestDryDist2[idx]) {
           bestDryDist2[idx] = d2;
-          dryMask[idx] = effHeelDry;
+          dryMask[idx] = targetDry;
         }
       }
     }
@@ -1363,13 +1277,7 @@ export function buildBrushStrokeMask(
       const dR = rB - rA;
       const dAlpha = aB - aA;
 
-      const segTiltA = tiltInfo.anyTilted && tiltInfo.ptAmt ? tiltInfo.ptAmt[i - 1] : 0;
-      const segTiltB = tiltInfo.anyTilted && tiltInfo.ptAmt ? tiltInfo.ptAmt[i] : 0;
-      const segAzA = tiltInfo.anyTilted && tiltInfo.ptAz ? tiltInfo.ptAz[i - 1] : 0;
-      const segAzB = tiltInfo.anyTilted && tiltInfo.ptAz ? tiltInfo.ptAz[i] : 0;
-      const segTilted = segTiltA > 0.01 || segTiltB > 0.01;
-      const maxSegTilt = segTiltA > segTiltB ? segTiltA : segTiltB;
-      const maxRPad = Math.max(rA, rB) * (1 + maxSegTilt * 1.02) + 2.0;
+      const maxRPad = Math.max(rA, rB) + 2.0;
       const sx0 = Math.max(0, Math.floor(Math.min(ax, b.x) - ox - maxRPad));
       const sx1 = Math.min(W - 1, Math.ceil(Math.max(ax, b.x) - ox + maxRPad));
       const sy0 = Math.max(0, Math.floor(Math.min(ay, b.y) - oy - maxRPad));
@@ -1391,29 +1299,11 @@ export function buildBrushStrokeMask(
           }
           const rx = dxA - vx * t;
           const ry = dyA - vy * t;
-
-          let d2: number;
-          let tiltAtPt = 0;
-          let heelEdgeFactor = 0;
-          if (segTilted) {
-            tiltAtPt = segTiltA + (segTiltB - segTiltA) * t;
-            const azAtPt = lerpAzimuthRad(segAzA, segAzB, t);
-            const cA = Math.cos(azAtPt);
-            const sA = Math.sin(azAtPt);
-            const sBroad = 1 + tiltAtPt * 1.02;
-            const sThin = Math.max(0.58, 1 - tiltAtPt * 0.26);
-            const du = (rx * cA + ry * sA) / sThin;
-            const dv = (-rx * sA + ry * cA) / sBroad;
-            d2 = du * du + dv * dv;
-            const rCur = rA + dR * t;
-            heelEdgeFactor = clamp(Math.abs(dv) / Math.max(1, rCur), 0, 1);
-          } else {
-            d2 = rx * rx + ry * ry;
-          }
+          const d2 = rx * rx + ry * ry;
 
           let r: number;
           let cov: number;
-          if (constR && !segTilted) {
+          if (constR) {
             if (d2 > cRPad2) continue;
             r = cR;
             if (d2 <= cRInner2) {
@@ -1466,7 +1356,7 @@ export function buildBrushStrokeMask(
                 flowY[idx] = dirY;
               }
               if (acrossDist) {
-                const ac = (rx * -dirY + ry * dirX) * (constR && !segTilted ? cInvR : 1 / (r * (1 + tiltAtPt * 1.02) > 1 ? r * (1 + tiltAtPt * 1.02) : 1));
+                const ac = (rx * -dirY + ry * dirX) * (constR ? cInvR : 1 / (r > 1 ? r : 1));
                 acrossDist[idx] = ac < -1 ? -1 : ac > 1 ? 1 : ac;
               }
               if (speedMask) speedMask[idx] = sA + dS * t;
@@ -1485,8 +1375,7 @@ export function buildBrushStrokeMask(
             if (d2 <= bestDryDist2[idx] || prog > bestDryProg[idx] + 0.22) {
               bestDryDist2[idx] = d2;
               bestDryProg[idx] = prog;
-              const tiltDryBoost = tiltAtPt > 0.01 ? tiltAtPt * (0.06 + heelEdgeFactor * 0.24) : 0;
-              dryMask[idx] = clamp(dA + (dB - dA) * t + tiltDryBoost, 0, 1);
+              dryMask[idx] = dA + (dB - dA) * t;
             }
           }
         }
@@ -1588,9 +1477,7 @@ export function buildOilBrushMask(
     !settings.eraserMode &&
     Boolean(settings.smudgeMode || settings.oilSmudge || settings.wetSmudge);
   const smudgePad = isAnySmudge ? Math.ceil(Math.max(28, bandW * (0.48 + 0.38 * edge))) : 0;
-  const tiltInfo = computeStrokeTiltField(points, settings);
-  const tiltPad = tiltInfo.anyTilted ? Math.ceil(baseRadius * tiltInfo.maxAmt * 1.15 + 6) : 0;
-  const P = Math.ceil(baseRadius + 16 + smudgePad + tiltPad + settings.wobble * 1.4 + settings.blur * 0.95);
+  const P = Math.ceil(baseRadius + 16 + smudgePad + settings.wobble * 1.4 + settings.blur * 0.95);
 
   const ox = Math.max(0, Math.floor(minX - P));
   const oy = Math.max(0, Math.floor(minY - P));
@@ -1620,13 +1507,11 @@ export function buildOilBrushMask(
     rawP: number,
     ux: number,
     uy: number,
-    prog: number,
-    tiltAmt = 0,
-    tiltAz = 0
+    prog: number
   ) => {
     stampCounter++;
     const p = clamp(Number.isFinite(rawP) ? rawP : 0.75, 0.004, 1);
-    const { radius: rBase, alpha: targetAlpha, dry: pDry } = computeStrokePressureMetrics(
+    const { radius: r, alpha: targetAlpha, dry: pDry } = computeStrokePressureMetrics(
       p,
       baseRadius,
       settings.pressureSize,
@@ -1636,28 +1521,8 @@ export function buildOilBrushMask(
       settings.pressureSizeCurve,
       strokeHasPressure
     );
-    const r = rBase * (1 + tiltAmt * 1.05);
-    const sScale = Math.max(0.75, rBase * 0.56 * Math.max(0.62, 1 - tiltAmt * 0.26));
-    const targetDry = clamp(pDry + (prog > 0.78 ? ((prog - 0.78) / 0.22) * 0.24 : 0) + tiltAmt * 0.22, 0, 1);
-
-    let effUx = ux;
-    let effUy = uy;
-    if (tiltAmt > 0.01) {
-      let tUx = Math.cos(tiltAz);
-      let tUy = Math.sin(tiltAz);
-      if (tUx * ux + tUy * uy < 0) {
-        tUx = -tUx;
-        tUy = -tUy;
-      }
-      const b = clamp(tiltAmt * 0.65, 0, 0.72);
-      const mx = ux * (1 - b) + tUx * b;
-      const my = uy * (1 - b) + tUy * b;
-      const ml = Math.hypot(mx, my);
-      if (ml > 1e-4) {
-        effUx = mx / ml;
-        effUy = my / ml;
-      }
-    }
+    const sScale = Math.max(0.75, r * 0.56);
+    const targetDry = clamp(pDry + (prog > 0.78 ? ((prog - 0.78) / 0.22) * 0.24 : 0), 0, 1);
 
     const lx = gx - ox;
     const ly = gy - oy;
@@ -1667,8 +1532,8 @@ export function buildOilBrushMask(
     const sx1 = Math.min(W - 1, Math.ceil(lx + rPad));
     const sy0 = Math.max(0, Math.floor(ly - rPad));
     const sy1 = Math.min(H - 1, Math.ceil(ly + rPad));
-    const nx = -effUy;
-    const ny = effUx;
+    const nx = -uy;
+    const ny = ux;
     const invR = 1 / r;
     const invSScale = 1 / sScale;
     const aaNorm = clamp(2.2 * invR, 0.04, 0.42);
@@ -1722,16 +1587,7 @@ export function buildOilBrushMask(
   };
 
   if (points.length === 1) {
-    stampOilDab(
-      points[0].x,
-      points[0].y,
-      points[0].pressure,
-      0.92,
-      -0.39,
-      0.5,
-      tiltInfo.anyTilted && tiltInfo.ptAmt ? tiltInfo.ptAmt[0] : 0,
-      tiltInfo.anyTilted && tiltInfo.ptAz ? tiltInfo.ptAz[0] : 0
-    );
+    stampOilDab(points[0].x, points[0].y, points[0].pressure, 0.92, -0.39, 0.5);
   } else {
     const n = points.length;
     const ptR = new Float32Array(n);
@@ -1815,12 +1671,7 @@ export function buildOilBrushMask(
       const uyB = vUy[i];
       const baseProg = cumLen[i - 1];
 
-      const segTiltA = tiltInfo.anyTilted && tiltInfo.ptAmt ? tiltInfo.ptAmt[i - 1] : 0;
-      const segTiltB = tiltInfo.anyTilted && tiltInfo.ptAmt ? tiltInfo.ptAmt[i] : 0;
-      const segAzA = tiltInfo.anyTilted && tiltInfo.ptAz ? tiltInfo.ptAz[i - 1] : 0;
-      const segAzB = tiltInfo.anyTilted && tiltInfo.ptAz ? tiltInfo.ptAz[i] : 0;
-      const maxSegTilt = segTiltA > segTiltB ? segTiltA : segTiltB;
-      const maxRPad = Math.max(rA, rB) * (1 + maxSegTilt * 1.05) + 3.5;
+      const maxRPad = Math.max(rA, rB) + 3.5;
       const sx0 = Math.max(0, Math.floor(Math.min(a.x, b.x) - ox - maxRPad));
       const sx1 = Math.min(W - 1, Math.ceil(Math.max(a.x, b.x) - ox + maxRPad));
       const sy0 = Math.max(0, Math.floor(Math.min(a.y, b.y) - oy - maxRPad));
@@ -1836,9 +1687,7 @@ export function buildOilBrushMask(
           const t = segLen2 > 1e-6 ? clamp((dxA * vx + dyA * vy) / segLen2, 0, 1) : 0;
           const rx = gx - (a.x + vx * t);
           const ry = gy - (a.y + vy * t);
-          const rBase = rA + (rB - rA) * t;
-          const tiltAtPt = maxSegTilt > 0.01 ? segTiltA + (segTiltB - segTiltA) * t : 0;
-          const r = rBase * (1 + tiltAtPt * 1.05);
+          const r = rA + (rB - rA) * t;
           const rPad = r + 3.5;
           if (rx * rx + ry * ry > rPad * rPad) continue;
 
@@ -1847,28 +1696,11 @@ export function buildOilBrushMask(
           const uLen = Math.hypot(ux, uy) || 1;
           ux /= uLen;
           uy /= uLen;
-          if (tiltAtPt > 0.01) {
-            const azPt = lerpAzimuthRad(segAzA, segAzB, t);
-            let tUx = Math.cos(azPt);
-            let tUy = Math.sin(azPt);
-            if (tUx * ux + tUy * uy < 0) {
-              tUx = -tUx;
-              tUy = -tUy;
-            }
-            const blend = clamp(tiltAtPt * 0.65, 0, 0.72);
-            const mx = ux * (1 - blend) + tUx * blend;
-            const my = uy * (1 - blend) + tUy * blend;
-            const ml = Math.hypot(mx, my);
-            if (ml > 1e-4) {
-              ux = mx / ml;
-              uy = my / ml;
-            }
-          }
           const nx = -uy;
           const ny = ux;
 
           const invR = 1 / Math.max(0.75, r);
-          const sScale = Math.max(0.75, rBase * 0.56 * Math.max(0.62, 1 - tiltAtPt * 0.26));
+          const sScale = Math.max(0.75, r * 0.56);
           const uNorm = (rx * nx + ry * ny) * invR;
           const sNorm = (rx * ux + ry * uy) / sScale;
           const e2 = uNorm * uNorm + sNorm * sNorm;
@@ -1891,8 +1723,7 @@ export function buildOilBrushMask(
           const prog = clamp((baseProg + segLen * t) * invTotal, 0, 1);
           if (stampStamp[idx] < 0 || ellip < bestEllip[idx] || (cov > 0.12 && prog > alongProg[idx] + 0.22)) {
             const pDry = dA + (dB - dA) * t;
-            const heelDry = tiltAtPt > 0.01 ? tiltAtPt * (0.06 + Math.abs(uNorm) * 0.22) : 0;
-            const targetDry = clamp(pDry + (prog > 0.78 ? ((prog - 0.78) / 0.22) * 0.24 : 0) + heelDry, 0, 1);
+            const targetDry = clamp(pDry + (prog > 0.78 ? ((prog - 0.78) / 0.22) * 0.24 : 0), 0, 1);
             stampStamp[idx] = 1;
             bestEllip[idx] = ellip;
             opMask[idx] = aA + (aB - aA) * t;
@@ -2003,9 +1834,7 @@ export function buildFanBrushMask(
   const { speeds, bends } = computeStrokeKinematics(points, segLens, baseDiameter);
   const bandW = clamp(fanHalfWidth * 1.45, 16, 460);
   const bristleW = clamp(bandW / 18, 1.5, 10);
-  const tiltInfo = computeStrokeTiltField(points, settings);
-  const tiltPad = tiltInfo.anyTilted ? Math.ceil(fanHalfWidth * tiltInfo.maxAmt * 0.72 + 8) : 0;
-  const P = Math.ceil(fanHalfWidth + chiselHalfThick * 1.9 + 14 + tiltPad + settings.wobble * 1.2 + settings.blur * 0.95);
+  const P = Math.ceil(fanHalfWidth + chiselHalfThick * 1.9 + 14 + settings.wobble * 1.2 + settings.blur * 0.95);
 
   const ox = Math.max(0, Math.floor(minX - P));
   const oy = Math.max(0, Math.floor(minY - P));
@@ -2053,8 +1882,7 @@ export function buildFanBrushMask(
     isDrag: boolean,
     spd: number,
     bend: number,
-    rotRad: number,
-    tiltAmt = 0
+    rotRad: number
   ) => {
     dabCounter++;
     const p = clamp(Number.isFinite(rawP) ? rawP : 0.75, 0.004, 1);
@@ -2074,15 +1902,12 @@ export function buildFanBrushMask(
     // Light pressure leaves a fine whisper corner tip; heavier pressure fans organically outward
     const maxSpreadSpan = 0.78 + spreadN * 0.28;
     const spreadSpan = clamp(minFanScale + (maxSpreadSpan - minFanScale) * pCurve, minFanScale, 1.08);
-    const activeHalfW = Math.max(2.0, fanHalfWidth * spreadSpan * (1 + tiltAmt * 0.65));
+    const activeHalfW = Math.max(2.0, fanHalfWidth * spreadSpan);
     const sHalfThick = Math.max(
       1.0,
-      chiselHalfThick *
-        (isDrag ? 1.05 : 1.75) *
-        (minFanScale * 1.2 + (1 - minFanScale * 1.2) * pCurve) *
-        Math.max(0.58, 1 - tiltAmt * 0.24)
+      chiselHalfThick * (isDrag ? 1.05 : 1.75) * (minFanScale * 1.2 + (1 - minFanScale * 1.2) * pCurve)
     );
-    const targetDry = clamp(pDry + (prog > 0.72 ? ((prog - 0.72) / 0.28) * 0.22 : 0) + tiltAmt * 0.24, 0, 1);
+    const targetDry = clamp(pDry + (prog > 0.72 ? ((prog - 0.72) / 0.28) * 0.22 : 0), 0, 1);
 
     // Apply oblique wrist cant when Auto Angle is enabled, plus barrel/tip rotation in any 360 deg direction
     const baseStrokeAng = settings.auto ? Math.atan2(uy, ux) + cantBiasRad : manualRad;
@@ -2176,8 +2001,7 @@ export function buildFanBrushMask(
       false,
       0.35,
       0,
-      rot0,
-      tiltInfo.anyTilted && tiltInfo.ptAmt ? tiltInfo.ptAmt[0] : 0
+      rot0
     );
   } else {
     let accLen = 0;
@@ -2206,8 +2030,7 @@ export function buildFanBrushMask(
       true,
       speeds[0],
       bends[0],
-      rot0,
-      tiltInfo.anyTilted && tiltInfo.ptAmt ? tiltInfo.ptAmt[0] : 0
+      rot0
     );
     const p0Scale = clamp(minFanScale + (1 - minFanScale) * Math.pow(clamp(points[0].pressure, 0.004, 1), fanGamma), minFanScale, 1);
     nextDabAt = Math.max(0.9, Math.min(baseStepPx, chiselHalfThick * p0Scale * 0.45));
@@ -2251,8 +2074,6 @@ export function buildFanBrushMask(
           tyA + (tyB - tyA) * t,
           settings
         );
-        const tAmtA = tiltInfo.anyTilted && tiltInfo.ptAmt ? tiltInfo.ptAmt[i - 1] : 0;
-        const tAmtB = tiltInfo.anyTilted && tiltInfo.ptAmt ? tiltInfo.ptAmt[i] : 0;
         stampChiselFanDab(
           a.x + dx * t,
           a.y + dy * t,
@@ -2263,8 +2084,7 @@ export function buildFanBrushMask(
           true,
           speeds[i - 1] + (speeds[i] - speeds[i - 1]) * t,
           bends[i - 1] + (bends[i] - bends[i - 1]) * t,
-          rotT,
-          tAmtA + (tAmtB - tAmtA) * t
+          rotT
         );
         const curScale = clamp(minFanScale + (1 - minFanScale) * Math.pow(clamp(ptP, 0.004, 1), fanGamma), minFanScale, 1);
         const localStepPx = Math.max(0.9, Math.min(baseStepPx, chiselHalfThick * curScale * 0.45));
@@ -2287,8 +2107,7 @@ export function buildFanBrushMask(
         true,
         speeds[nLast],
         bends[nLast],
-        rotLast,
-        tiltInfo.anyTilted && tiltInfo.ptAmt ? tiltInfo.ptAmt[nLast] : 0
+        rotLast
       );
     }
   }
@@ -2366,9 +2185,7 @@ export function buildWashBrushMask(
   const { speeds } = computeStrokeKinematics(points, segLens, baseDiameter);
   const bandW = clamp(baseRadius * 2, 12, 320);
   const bristleW = clamp(bandW / 14, 2, 14);
-  const tiltInfo = computeStrokeTiltField(points, settings);
-  const tiltPad = tiltInfo.anyTilted ? Math.ceil(baseRadius * tiltInfo.maxAmt * 1.0 + 6) : 0;
-  const P = Math.ceil(baseRadius * 1.32 + 18 + tiltPad + settings.wobble * 1.4 + settings.blur * 0.95);
+  const P = Math.ceil(baseRadius * 1.32 + 18 + settings.wobble * 1.4 + settings.blur * 0.95);
 
   const ox = Math.max(0, Math.floor(minX - P));
   const oy = Math.max(0, Math.floor(minY - P));
@@ -2401,9 +2218,7 @@ export function buildWashBrushMask(
     ux: number,
     uy: number,
     prog: number,
-    spd: number,
-    tiltAmt = 0,
-    tiltAz = 0
+    spd: number
   ) => {
     dabCounter++;
     const p = clamp(Number.isFinite(rawP) ? rawP : 0.75, 0.004, 1);
@@ -2418,27 +2233,7 @@ export function buildWashBrushMask(
       strokeHasPressure
     );
     // Slow pools spread slightly wider; fast strokes pull in cleanly
-    const rBase = Math.max(0.85, rawR * (1.06 - spd * 0.14));
-    const r = rBase * (1 + tiltAmt * 0.92);
-
-    let effUx = ux;
-    let effUy = uy;
-    if (tiltAmt > 0.01) {
-      let tUx = Math.cos(tiltAz);
-      let tUy = Math.sin(tiltAz);
-      if (tUx * ux + tUy * uy < 0) {
-        tUx = -tUx;
-        tUy = -tUy;
-      }
-      const b = clamp(tiltAmt * 0.65, 0, 0.72);
-      const mx = ux * (1 - b) + tUx * b;
-      const my = uy * (1 - b) + tUy * b;
-      const ml = Math.hypot(mx, my);
-      if (ml > 1e-4) {
-        effUx = mx / ml;
-        effUy = my / ml;
-      }
-    }
+    const r = Math.max(0.85, rawR * (1.06 - spd * 0.14));
 
     const lx = gx - ox;
     const ly = gy - oy;
@@ -2448,10 +2243,10 @@ export function buildWashBrushMask(
     const sx1 = Math.min(W - 1, Math.ceil(lx + rPad));
     const sy0 = Math.max(0, Math.floor(ly - rPad));
     const sy1 = Math.min(H - 1, Math.ceil(ly + rPad));
-    const nx = -effUy;
-    const ny = effUx;
+    const nx = -uy;
+    const ny = ux;
     const invR = 1 / Math.max(0.95, r);
-    const sScale = Math.max(0.85, rBase * 0.78 * Math.max(0.58, 1 - tiltAmt * 0.28));
+    const sScale = Math.max(0.85, r * 0.78);
     const invS = 1 / sScale;
 
     for (let y = sy0; y <= sy1; y++) {
@@ -2486,7 +2281,7 @@ export function buildWashBrushMask(
           flowY[idx] = uy;
           acrossDist[idx] = clamp(uNorm, -1, 1);
           alongProg[idx] = prog;
-          dryMask[idx] = clamp(pDry + tiltAmt * 0.22, 0, 1);
+          dryMask[idx] = pDry;
           pressureMask[idx] = p;
           speedMask[idx] = spd;
         }
@@ -2495,17 +2290,7 @@ export function buildWashBrushMask(
   };
 
   if (points.length === 1) {
-    stampWashDab(
-      points[0].x,
-      points[0].y,
-      points[0].pressure,
-      1,
-      0,
-      0.5,
-      0.35,
-      tiltInfo.anyTilted && tiltInfo.ptAmt ? tiltInfo.ptAmt[0] : 0,
-      tiltInfo.anyTilted && tiltInfo.ptAz ? tiltInfo.ptAz[0] : 0
-    );
+    stampWashDab(points[0].x, points[0].y, points[0].pressure, 1, 0, 0.5, 0.35);
   } else {
     let accLen = 0;
     const invTotal = totalLen > 1e-3 ? 1 / totalLen : 1;
@@ -2561,10 +2346,6 @@ export function buildWashBrushMask(
       for (let s = 0; s <= steps; s++) {
         const t = s / steps;
         const arc = clamp((accLen + dist * t) * invTotal, 0, 1);
-        const tAmtA = tiltInfo.anyTilted && tiltInfo.ptAmt ? tiltInfo.ptAmt[i - 1] : 0;
-        const tAmtB = tiltInfo.anyTilted && tiltInfo.ptAmt ? tiltInfo.ptAmt[i] : 0;
-        const tAzA = tiltInfo.anyTilted && tiltInfo.ptAz ? tiltInfo.ptAz[i - 1] : 0;
-        const tAzB = tiltInfo.anyTilted && tiltInfo.ptAz ? tiltInfo.ptAz[i] : 0;
         stampWashDab(
           a.x + dx * t,
           a.y + dy * t,
@@ -2572,9 +2353,7 @@ export function buildWashBrushMask(
           smoothUx,
           smoothUy,
           arc,
-          sA + (sB - sA) * t,
-          tAmtA + (tAmtB - tAmtA) * t,
-          lerpAzimuthRad(tAzA, tAzB, t)
+          sA + (sB - sA) * t
         );
       }
       accLen += dist;
@@ -2652,12 +2431,9 @@ export function buildWatercolorBrushMask(
   const { speeds } = computeStrokeKinematics(points, segLens, baseDiameter);
   const bandW = clamp(baseRadius * 2, 12, 320);
   const bristleW = clamp(bandW / 14, 2, 14);
-  const tiltInfo = computeStrokeTiltField(points, settings);
-  const tiltPad = tiltInfo.anyTilted ? Math.ceil(baseRadius * tiltInfo.maxAmt * (wetPaper ? 1.15 : 0.95) + 6) : 0;
   const P = Math.ceil(
     baseRadius * (wetPaper ? 1.55 * bloomBoost : 1.28) +
       (wetPaper ? 28 : 18) +
-      tiltPad +
       settings.wobble * 1.4 +
       settings.blur * 0.95
   );
@@ -2693,9 +2469,7 @@ export function buildWatercolorBrushMask(
     ux: number,
     uy: number,
     prog: number,
-    spd: number,
-    tiltAmt = 0,
-    tiltAz = 0
+    spd: number
   ) => {
     dabCounter++;
     const p = clamp(Number.isFinite(rawP) ? rawP : 0.75, 0.004, 1);
@@ -2709,27 +2483,7 @@ export function buildWatercolorBrushMask(
       settings.pressureSizeCurve,
       strokeHasPressure
     );
-    const rBase = Math.max(0.85, rawR * (wetPaper ? 1.08 * bloomBoost - spd * 0.12 : 1.02 - spd * 0.12));
-    const r = rBase * (1 + tiltAmt * 0.9);
-
-    let effUx = ux;
-    let effUy = uy;
-    if (tiltAmt > 0.01) {
-      let tUx = Math.cos(tiltAz);
-      let tUy = Math.sin(tiltAz);
-      if (tUx * ux + tUy * uy < 0) {
-        tUx = -tUx;
-        tUy = -tUy;
-      }
-      const b = clamp(tiltAmt * 0.65, 0, 0.72);
-      const mx = ux * (1 - b) + tUx * b;
-      const my = uy * (1 - b) + tUy * b;
-      const ml = Math.hypot(mx, my);
-      if (ml > 1e-4) {
-        effUx = mx / ml;
-        effUy = my / ml;
-      }
-    }
+    const r = Math.max(0.85, rawR * (wetPaper ? 1.08 * bloomBoost - spd * 0.12 : 1.02 - spd * 0.12));
 
     const lx = gx - ox;
     const ly = gy - oy;
@@ -2739,10 +2493,10 @@ export function buildWatercolorBrushMask(
     const sx1 = Math.min(W - 1, Math.ceil(lx + rPad));
     const sy0 = Math.max(0, Math.floor(ly - rPad));
     const sy1 = Math.min(H - 1, Math.ceil(ly + rPad));
-    const nx = -effUy;
-    const ny = effUx;
+    const nx = -uy;
+    const ny = ux;
     const invR = 1 / Math.max(0.95, r);
-    const sScale = Math.max(0.85, rBase * (wetPaper ? 0.88 : 0.78) * Math.max(0.58, 1 - tiltAmt * 0.28));
+    const sScale = Math.max(0.85, r * (wetPaper ? 0.88 : 0.78));
     const invS = 1 / sScale;
     const e2Limit = wetPaper ? 2.02 : 1.18;
     const covOuter = wetPaper ? 1.38 : 1.06;
@@ -2780,7 +2534,7 @@ export function buildWatercolorBrushMask(
           flowY[idx] = uy;
           acrossDist[idx] = clamp(uNorm, -1, 1);
           alongProg[idx] = prog;
-          dryMask[idx] = clamp(pDry + tiltAmt * 0.2, 0, 1);
+          dryMask[idx] = pDry;
           pressureMask[idx] = p;
           speedMask[idx] = spd;
         }
@@ -2789,17 +2543,7 @@ export function buildWatercolorBrushMask(
   };
 
   if (points.length === 1) {
-    stampWatercolorDab(
-      points[0].x,
-      points[0].y,
-      points[0].pressure,
-      1,
-      0,
-      0.5,
-      0.35,
-      tiltInfo.anyTilted && tiltInfo.ptAmt ? tiltInfo.ptAmt[0] : 0,
-      tiltInfo.anyTilted && tiltInfo.ptAz ? tiltInfo.ptAz[0] : 0
-    );
+    stampWatercolorDab(points[0].x, points[0].y, points[0].pressure, 1, 0, 0.5, 0.35);
   } else {
     let accLen = 0;
     const invTotal = totalLen > 1e-3 ? 1 / totalLen : 1;
@@ -2855,10 +2599,6 @@ export function buildWatercolorBrushMask(
       for (let s = 0; s <= steps; s++) {
         const t = s / steps;
         const arc = clamp((accLen + dist * t) * invTotal, 0, 1);
-        const tAmtA = tiltInfo.anyTilted && tiltInfo.ptAmt ? tiltInfo.ptAmt[i - 1] : 0;
-        const tAmtB = tiltInfo.anyTilted && tiltInfo.ptAmt ? tiltInfo.ptAmt[i] : 0;
-        const tAzA = tiltInfo.anyTilted && tiltInfo.ptAz ? tiltInfo.ptAz[i - 1] : 0;
-        const tAzB = tiltInfo.anyTilted && tiltInfo.ptAz ? tiltInfo.ptAz[i] : 0;
         stampWatercolorDab(
           a.x + dx * t,
           a.y + dy * t,
@@ -2866,9 +2606,7 @@ export function buildWatercolorBrushMask(
           smoothUx,
           smoothUy,
           arc,
-          sA + (sB - sA) * t,
-          tAmtA + (tAmtB - tAmtA) * t,
-          lerpAzimuthRad(tAzA, tAzB, t)
+          sA + (sB - sA) * t
         );
       }
       accLen += dist;

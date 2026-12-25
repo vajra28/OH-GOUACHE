@@ -138,8 +138,6 @@ export interface RenderTaskInput {
   proBrushChalk?: number;
   proBrushFlow?: number;
   proBrushMix?: number;
-  pencilTiltBrushEdges?: boolean;
-  pencilTiltStrength?: number;
 }
 
 export interface RenderResult {
@@ -428,8 +426,6 @@ function runSync(input: RenderTaskInput): RenderResult {
       oilProLoad: input.oilProLoad,
       lassoArchSign: input.lassoArchSign ?? null,
       lassoSpeed: input.lassoSpeed ?? null,
-      pencilTiltBrushEdges: input.pencilTiltBrushEdges,
-      pencilTiltStrength: input.pencilTiltStrength,
     });
     return {
       rgba: new Uint8ClampedArray(out.buffer),
@@ -845,8 +841,6 @@ export async function runGouacheRender(input: RenderTaskInput): Promise<RenderRe
     proBrushChalk: input.proBrushChalk,
     proBrushFlow: input.proBrushFlow,
     proBrushMix: input.proBrushMix,
-    pencilTiltBrushEdges: input.pencilTiltBrushEdges,
-    pencilTiltStrength: input.pencilTiltStrength,
   };
 
   try {

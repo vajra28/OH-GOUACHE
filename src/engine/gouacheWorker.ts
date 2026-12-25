@@ -118,8 +118,6 @@ export interface WorkerRequest {
   dryScale?: number;
   canvasTextureScale?: number;
   canvasTextureEnabled?: boolean;
-  pencilTiltBrushEdges?: boolean;
-  pencilTiltStrength?: number;
   wetPaper?: boolean;
   gouacheProStyle?: 'flatBlock' | 'filbertCream' | 'roundDetail' | 'wetReactivate' | 'dryTooth' | 'washUnderpaint' | 'heavyStroke';
   gouacheProFlow?: number;
@@ -591,8 +589,6 @@ self.onmessage = (e: MessageEvent<WorkerRequest>) => {
         oilProLoad: req.oilProLoad,
         lassoArchSign: req.lassoArchSign ?? null,
         lassoSpeed: req.lassoSpeed ?? null,
-        pencilTiltBrushEdges: req.pencilTiltBrushEdges,
-        pencilTiltStrength: req.pencilTiltStrength,
       });
       const resp: WorkerResponse = {
         id: req.id,
