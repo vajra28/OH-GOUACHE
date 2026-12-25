@@ -192,6 +192,7 @@ interface PaintCanvasProps {
   animTrackOverlays?: AnimTrackOverlay[];
   animTrackVersion?: number;
   grayscalePreview?: boolean;
+  onPencilDoubleTap?: () => void;
 }
 
 const EMPTY_TAPE_STRIPS: MaskingTapeStrip[] = [];
@@ -277,6 +278,7 @@ export const PaintCanvas = React.forwardRef<PaintCanvasHandle, PaintCanvasProps>
       animTrackOverlays = EMPTY_TRACK_OVERLAYS,
       animTrackVersion = 0,
       grayscalePreview = false,
+      onPencilDoubleTap,
     },
     ref
   ) => {
@@ -404,6 +406,8 @@ export const PaintCanvas = React.forwardRef<PaintCanvasHandle, PaintCanvasProps>
     const strokePointsRef = useRef<StrokePoint[]>([]);
     const lastDrawnStrokeIdxRef = useRef<number>(0);
     const liveStrokeLenRef = useRef<number>(0);
+    const lastPenTapRef = useRef<{ t: number; x: number; y: number } | null>(null);
+    const penTapStartRef = useRef<{ t: number; x: number; y: number; pointerId: number } | null>(null);
     const overlayRafRef = useRef<number | null>(null);
     const overlayFullPendingRef = useRef<boolean>(false);
     const overlayDirtyRectRef = useRef<{ x: number; y: number; w: number; h: number } | null>(null);
@@ -2438,7 +2442,21 @@ export const PaintCanvas = React.forwardRef<PaintCanvasHandle, PaintCanvasProps>
         const strokeHasPressure = pointsHaveRealPressure(pts);
         const hasDirtyLive =
           !isErasing && !smudgeActive && Boolean(dirtyColors && dirtyColors.length >= 6);
-        const stampOne = (px: number, py: number, pressure: number, ang: number, arcLen: number) => {
+        const tiltEdgesOn = settings.pencilTiltBrushEdges !== false;
+        const tiltStrengthN = tiltEdgesOn
+          ? clamp((settings.pencilTiltStrength ?? 75) / 100, 0, 1)
+          : 0;
+        const stampOne = (
+          px: number,
+          py: number,
+          pressure: number,
+          ang: number,
+          arcLen: number,
+          tiltX = 0,
+          tiltY = 0,
+          altAngle?: number,
+          azAngle?: number
+        ) => {
           const pNorm = clamp(Number.isFinite(pressure) ? pressure : 0.75, 0.004, 1);
           const { radius: rawR, alpha: pAlpha, dry: pDry } = computeStrokePressureMetrics(
             pNorm,
@@ -2450,6 +2468,30 @@ export const PaintCanvas = React.forwardRef<PaintCanvasHandle, PaintCanvasProps>
             settings.pressureSizeCurve,
             strokeHasPressure
           );
+          let tiltAmt = 0;
+          let tiltAz = 0;
+          if (tiltStrengthN > 0.005) {
+            const hasAlt = typeof altAngle === 'number' && Number.isFinite(altAngle);
+            if (hasAlt || Math.abs(tiltX) > 0.01 || Math.abs(tiltY) > 0.01) {
+              const alt = hasAlt
+                ? clamp(altAngle as number, 0, Math.PI * 0.5)
+                : Math.atan2(
+                    1,
+                    Math.hypot(
+                      Math.tan(clamp(tiltX, -89, 89) * (Math.PI / 180)),
+                      Math.tan(clamp(tiltY, -89, 89) * (Math.PI / 180))
+                    )
+                  );
+              const flatness = clamp((Math.PI * 0.5 - alt - 0.14) / (Math.PI * 0.36), 0, 1);
+              if (flatness > 0.04) {
+                tiltAmt = flatness * tiltStrengthN;
+                tiltAz =
+                  typeof azAngle === 'number' && Number.isFinite(azAngle)
+                    ? azAngle
+                    : Math.atan2(tiltY, tiltX);
+              }
+            }
+          }
           const r = isFan ? baseR : rawR;
           let accumMul = 1;
           if (isAccum) {
@@ -2458,8 +2500,9 @@ export const PaintCanvas = React.forwardRef<PaintCanvasHandle, PaintCanvasProps>
             const fade = progEst <= startFade ? 0 : clamp((progEst - startFade) / (0.95 - startFade), 0, 1);
             accumMul = 1 - fade * (isFan ? 0.80 : isWash ? 0.62 : 0.70);
           }
+          const tiltAlphaFade = tiltAmt > 0.01 ? 1 - tiltAmt * 0.2 : 1;
           const alpha =
-            clamp(pAlpha, 0.12, 1) * (settings.opacity / 100) * accumMul;
+            clamp(pAlpha, 0.12, 1) * (settings.opacity / 100) * accumMul * tiltAlphaFade;
           const washWeight = clamp(
             (0.28 + (settings.washConcentration / 100) * 0.44 + baseDryNorm * 0.24) *
               (1 - (settings.washDilution / 100) * 0.45),
@@ -2492,9 +2535,16 @@ export const PaintCanvas = React.forwardRef<PaintCanvasHandle, PaintCanvasProps>
 
           const drawSize = spriteSize * (r * spriteScaleBase);
           const half = drawSize * 0.5;
+          let effAng = ang;
+          if (!isFan && tiltAmt > 0.01) {
+            let dAz = tiltAz - ang;
+            while (dAz > Math.PI) dAz -= Math.PI * 2;
+            while (dAz < -Math.PI) dAz += Math.PI * 2;
+            effAng = ang + dAz * clamp(tiltAmt * 0.65, 0, 0.72);
+          }
           ctx.save();
           ctx.translate(px, py);
-          ctx.rotate(ang);
+          ctx.rotate(effAng);
           if (isFan) {
             const pNonLin = Math.pow(pNorm, fanGamma);
             const pCurve = clamp(minFanScale + (1 - minFanScale) * pNonLin, minFanScale, 1);
@@ -2505,7 +2555,12 @@ export const PaintCanvas = React.forwardRef<PaintCanvasHandle, PaintCanvasProps>
               1.08
             );
             const fanThickScale = clamp(minFanScale * 1.2 + (1 - minFanScale * 1.2) * pCurve, minFanScale, 1);
-            ctx.scale(fanThickScale, fanSpreadScale);
+            ctx.scale(
+              fanThickScale * Math.max(0.58, 1 - tiltAmt * 0.24),
+              fanSpreadScale * (1 + tiltAmt * 0.65)
+            );
+          } else if (tiltAmt > 0.01) {
+            ctx.scale(Math.max(0.58, 1 - tiltAmt * 0.26), 1 + tiltAmt * 1.05);
           }
           ctx.drawImage(sprite, -half, -half, drawSize, drawSize);
           ctx.restore();
@@ -2543,7 +2598,17 @@ export const PaintCanvas = React.forwardRef<PaintCanvasHandle, PaintCanvasProps>
                 settings
               )
             : 0;
-          stampOne(pts[0].x, pts[0].y, pts[0].pressure, baseStrokeAng + rot0, 0);
+          stampOne(
+            pts[0].x,
+            pts[0].y,
+            pts[0].pressure,
+            baseStrokeAng + rot0,
+            0,
+            pts[0].tiltX ?? 0,
+            pts[0].tiltY ?? 0,
+            pts[0].altitudeAngle,
+            pts[0].azimuthAngle
+          );
         }
 
         const loopStart = Math.max(1, startIdx);
@@ -2584,23 +2649,46 @@ export const PaintCanvas = React.forwardRef<PaintCanvasHandle, PaintCanvasProps>
           const txB = b.tiltX ?? 0;
           const tyA = a.tiltY ?? 0;
           const tyB = b.tiltY ?? 0;
+          const altA = a.altitudeAngle;
+          const altB = b.altitudeAngle;
+          const azA = a.azimuthAngle;
+          const azB = b.azimuthAngle;
           for (let s = 1; s <= steps; s++) {
             const t = s / steps;
             const arc = liveStrokeLenRef.current + dist * t;
+            const iTx = txA + (txB - txA) * t;
+            const iTy = tyA + (tyB - tyA) * t;
             const rot = isFan
               ? computeFanBarrelOffsetRad(
                   twA + (twB - twA) * t,
-                  txA + (txB - txA) * t,
-                  tyA + (tyB - tyA) * t,
+                  iTx,
+                  iTy,
                   settings
                 )
               : 0;
+            const iAlt =
+              typeof altA === 'number' && Number.isFinite(altA) && typeof altB === 'number' && Number.isFinite(altB)
+                ? altA + (altB - altA) * t
+                : altA ?? altB;
+            let iAz: number | undefined;
+            if (typeof azA === 'number' && Number.isFinite(azA) && typeof azB === 'number' && Number.isFinite(azB)) {
+              let dAz = azB - azA;
+              while (dAz > Math.PI) dAz -= Math.PI * 2;
+              while (dAz < -Math.PI) dAz += Math.PI * 2;
+              iAz = azA + dAz * t;
+            } else {
+              iAz = azA ?? azB;
+            }
             stampOne(
               a.x + dx * t,
               a.y + dy * t,
               a.pressure + (b.pressure - a.pressure) * t,
               baseStrokeAng + rot,
-              arc
+              arc,
+              iTx,
+              iTy,
+              iAlt,
+              iAz
             );
           }
           liveStrokeLenRef.current += dist;
@@ -2631,6 +2719,8 @@ export const PaintCanvas = React.forwardRef<PaintCanvasHandle, PaintCanvasProps>
         settings.washConcentration,
         settings.wcDilution,
         settings.wcPigment,
+        settings.pencilTiltBrushEdges,
+        settings.pencilTiltStrength,
         wetPaper,
         getPreviewStampSprite,
       ]
@@ -3701,13 +3791,51 @@ export const PaintCanvas = React.forwardRef<PaintCanvasHandle, PaintCanvasProps>
       };
 
       const isPen = e.pointerType === 'pen';
+      const pencilDoubleTapButton =
+        Boolean(settings.pencilDoubleTapEnabled) &&
+        isPen &&
+        !settings.wacomEraserTip &&
+        (e.button === 5 || (e.buttons & 32) !== 0);
+      if (pencilDoubleTapButton && onPencilDoubleTap) {
+        clearHoverDwellTimer();
+        clearLongHoldTimer();
+        onPencilDoubleTap();
+        return;
+      }
+      const tipDoubleTapAllowed =
+        Boolean(settings.pencilDoubleTapEnabled) &&
+        Boolean(settings.pencilTipDoubleTap) &&
+        isPen &&
+        !transformSession &&
+        tool !== 'penTool' &&
+        tool !== 'puppetTool' &&
+        e.button !== 2 &&
+        (e.buttons & 2) === 0;
+      if (tipDoubleTapAllowed && onPencilDoubleTap) {
+        const prevTap = lastPenTapRef.current;
+        if (
+          prevTap &&
+          e.timeStamp - prevTap.t <= 340 &&
+          Math.hypot(e.clientX - prevTap.x, e.clientY - prevTap.y) <= 22
+        ) {
+          lastPenTapRef.current = null;
+          penTapStartRef.current = null;
+          clearHoverDwellTimer();
+          clearLongHoldTimer();
+          onPencilDoubleTap();
+          return;
+        }
+        penTapStartRef.current = { t: e.timeStamp, x: e.clientX, y: e.clientY, pointerId: e.pointerId };
+      } else {
+        penTapStartRef.current = null;
+      }
       // Wacom eraser tip sends button 5 / buttons & 32 when flipped; S Pen barrel sends buttons & 32; Wacom lower switch sends button 2 / buttons & 2
       const wacomBackEraserPressed =
         settings.wacomEraserTip && isPen && (e.button === 5 || (e.buttons & 32) !== 0);
       const penBarrelPick =
         isPen &&
         ((e.button === 2 || (e.buttons & 2) !== 0) ||
-          (!settings.wacomEraserTip && (e.button === 5 || (e.buttons & 32) !== 0)));
+          (!settings.wacomEraserTip && !settings.pencilDoubleTapEnabled && (e.button === 5 || (e.buttons & 32) !== 0)));
       const penHitsNodeOrHandle =
         tool === 'penTool' &&
         (() => {
@@ -5587,6 +5715,18 @@ export const PaintCanvas = React.forwardRef<PaintCanvasHandle, PaintCanvasProps>
       if (penDragRef.current && penDragRef.current.pointerId === e.pointerId) {
         penDragRef.current = null;
         return;
+      }
+
+      if (penTapStartRef.current && penTapStartRef.current.pointerId === e.pointerId) {
+        const ts = penTapStartRef.current;
+        penTapStartRef.current = null;
+        if (
+          e.type === 'pointerup' &&
+          e.timeStamp - ts.t <= 240 &&
+          Math.hypot(e.clientX - ts.x, e.clientY - ts.y) <= 18
+        ) {
+          lastPenTapRef.current = { t: e.timeStamp, x: e.clientX, y: e.clientY };
+        }
       }
 
       if (isBarrelPickRef.current || isLongHoldPickRef.current) {

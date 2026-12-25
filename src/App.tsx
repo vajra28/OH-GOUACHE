@@ -72,8 +72,10 @@ import {
   OIL_PRO_PRESETS,
   OilBristleStyle,
   OilProStyle,
+  PENCIL_DOUBLE_TAP_ACTIONS,
   PRO_BRUSH_PRESETS,
   PURE_NOISE_PRESETS,
+  PencilDoubleTapAction,
   ProBrushTip,
   PenAnchor,
   PenBrushTarget,
@@ -469,6 +471,30 @@ function sanitizeBrushSettings(raw: Partial<BrushSettings>): BrushSettings {
   const merged: BrushSettings = { ...DEFAULT_SETTINGS, ...raw };
   merged.accumulateReal = Boolean(merged.accumulateReal);
   merged.wacomEraserTip = Boolean(merged.wacomEraserTip);
+  merged.pencilDoubleTapEnabled = Boolean(merged.pencilDoubleTapEnabled);
+  merged.pencilTipDoubleTap = Boolean(merged.pencilTipDoubleTap);
+  merged.pencilTiltBrushEdges = merged.pencilTiltBrushEdges !== false;
+  const validPencilDoubleTapActions: PencilDoubleTapAction[] = [
+    'smudge',
+    'lassoBrush',
+    'cyclePaint',
+    'eraser',
+    'oilBrush',
+    'fanBrush',
+    'washBrush',
+    'watercolorBrush',
+    'eyedropper',
+  ];
+  merged.pencilDoubleTapAction = validPencilDoubleTapActions.includes(merged.pencilDoubleTapAction)
+    ? merged.pencilDoubleTapAction
+    : DEFAULT_SETTINGS.pencilDoubleTapAction;
+  merged.pencilTiltStrength = clamp(
+    Number.isFinite(merged.pencilTiltStrength)
+      ? Math.round(merged.pencilTiltStrength)
+      : DEFAULT_SETTINGS.pencilTiltStrength,
+    0,
+    100
+  );
   merged.touchColorPick = Boolean(merged.touchColorPick);
   merged.colorPickDelayMs = clamp(
     Number.isFinite(merged.colorPickDelayMs)
@@ -2169,6 +2195,134 @@ export function App() {
     [transformSession]
   );
 
+  const handlePencilDoubleTap = useCallback(() => {
+    const cur = settingsRef.current;
+    if (!cur.pencilDoubleTapEnabled) return;
+    const action = cur.pencilDoubleTapAction || 'smudge';
+    const curTool = toolRef.current;
+    const paintCycle: ToolId[] = [
+      'lasso',
+      'brushTool',
+      'oilBrush',
+      'fanBrush',
+      'washBrush',
+      'watercolorBrush',
+    ];
+    const toolLabelMap: Record<ToolId, string> = {
+      lasso: 'Lasso',
+      smudgeLasso: 'Smudge Lasso',
+      rectMarquee: 'Rect',
+      ellipseMarquee: 'Ellipse',
+      brushTool: 'Brush',
+      oilBrush: 'Oil',
+      washBrush: 'Wash',
+      watercolorBrush: 'Watercolor',
+      fanBrush: 'Fan',
+      penTool: 'Pen',
+      tapeTool: 'Tape',
+      puppetTool: 'Puppet',
+      bonePose: 'Pose Bone',
+      boneAdd: 'Add Bone',
+      boneReparent: 'Reparent',
+      boneBind: 'Bind Bone',
+      vectorShape: 'Vector',
+      liquidShape: 'Liquid',
+      pointTweak: 'Tweak',
+      eraser: 'Eraser',
+      eyedropper: 'Eyedropper',
+    };
+
+    switch (action) {
+      case 'smudge': {
+        const anySmudgeOn =
+          !cur.eraserMode && (cur.smudgeMode || cur.oilSmudge || curTool === 'smudgeLasso');
+        if (anySmudgeOn) {
+          setSettings((prev) => ({
+            ...prev,
+            smudgeMode: false,
+            wetSmudge: false,
+            oilSmudge: false,
+            oilMix: false,
+          }));
+          if (curTool === 'smudgeLasso') {
+            selectTool(lastShapeToolRef.current || 'lasso');
+          }
+          flashPenStatus('Smudge Off');
+        } else {
+          setSettings((prev) => ({
+            ...prev,
+            smudgeMode: true,
+            eraserMode: false,
+            washMode: false,
+            pureNoise: false,
+            hatchingCharcoal: false,
+            mixerLasso: false,
+          }));
+          flashPenStatus('Smudge On');
+        }
+        break;
+      }
+      case 'lassoBrush': {
+        const isShapeNow =
+          curTool === 'lasso' || curTool === 'rectMarquee' || curTool === 'ellipseMarquee' || curTool === 'smudgeLasso';
+        const next: ToolId = isShapeNow
+          ? lastBrushToolRef.current || 'brushTool'
+          : lastShapeToolRef.current || 'lasso';
+        selectTool(next);
+        flashPenStatus(toolLabelMap[next] || next);
+        break;
+      }
+      case 'cyclePaint': {
+        const idx = paintCycle.indexOf(curTool);
+        const next = paintCycle[(idx + 1) % paintCycle.length];
+        selectTool(next);
+        flashPenStatus(toolLabelMap[next] || next);
+        break;
+      }
+      case 'eraser': {
+        const nextErase = !cur.eraserMode;
+        setSettings((prev) => ({
+          ...prev,
+          eraserMode: nextErase,
+          smudgeMode: nextErase ? false : prev.smudgeMode,
+          oilSmudge: nextErase ? false : prev.oilSmudge,
+          washMode: nextErase ? false : prev.washMode,
+        }));
+        if (nextErase && curTool === 'smudgeLasso') {
+          selectTool(lastShapeToolRef.current || 'lasso');
+        }
+        flashPenStatus(nextErase ? 'Eraser On' : 'Eraser Off');
+        break;
+      }
+      case 'eyedropper': {
+        if (curTool === 'eyedropper') {
+          const back = altPrevToolRef.current || lastBrushToolRef.current || 'brushTool';
+          altPrevToolRef.current = null;
+          selectTool(back);
+          flashPenStatus(toolLabelMap[back] || back);
+        } else {
+          altPrevToolRef.current = curTool;
+          selectTool('eyedropper');
+          flashPenStatus('Eyedropper');
+        }
+        break;
+      }
+      case 'oilBrush':
+      case 'fanBrush':
+      case 'washBrush':
+      case 'watercolorBrush': {
+        const targetTool: ToolId = action;
+        const next: ToolId =
+          curTool === targetTool
+            ? lastShapeToolRef.current || 'lasso'
+            : targetTool;
+        selectTool(next);
+        flashPenStatus(toolLabelMap[next] || next);
+        break;
+      }
+    }
+  }, [selectTool, flashPenStatus]);
+
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (listeningShortcutId) {
@@ -3218,6 +3372,8 @@ export function App() {
                 lassoAngleDeg: built.lassoAngleDeg ?? null,
                 lassoArchSign: built.lassoArchSign ?? null,
                 lassoSpeed: built.lassoSpeed ?? null,
+                pencilTiltBrushEdges: curSettings.pencilTiltBrushEdges,
+                pencilTiltStrength: curSettings.pencilTiltStrength,
               }
             : isGouacheProSel
             ? {
@@ -4108,6 +4264,10 @@ export function App() {
               y: pt.y - built.oy,
               pressure: pt.pressure,
               hasPressure: Boolean(pt.hasPressure),
+              tiltX: pt.tiltX,
+              tiltY: pt.tiltY,
+              altitudeAngle: pt.altitudeAngle,
+              azimuthAngle: pt.azimuthAngle,
             })),
             oilMixPressureSize: curSettings.pressureSize,
             oilMixPressureOpacity: curSettings.pressureOpacity,
@@ -4124,6 +4284,8 @@ export function App() {
             oilProLoad: curSettings.oilProLoad / 100,
             bristleVar: curSettings.oilBristleColorVar / 100,
             strokeVar: curSettings.oilStrokeColorVar / 100,
+            pencilTiltBrushEdges: curSettings.pencilTiltBrushEdges,
+            pencilTiltStrength: curSettings.pencilTiltStrength,
           });
           if (queuedEpoch !== docEpochRef.current) return;
           pushPatchUndo(targetLayer.id, res.ox, res.oy, res.W, res.H, activeLayerIdRef.current);
@@ -5973,6 +6135,8 @@ export function App() {
                     oilProLoad: curSettings.oilProLoad / 100,
                     bristleVar: curSettings.oilBristleColorVar / 100,
                     strokeVar: curSettings.oilStrokeColorVar / 100,
+                    pencilTiltBrushEdges: curSettings.pencilTiltBrushEdges,
+                    pencilTiltStrength: curSettings.pencilTiltStrength,
                   }
                 : useGouachePro
                 ? {
@@ -6830,6 +6994,8 @@ export function App() {
                     oilProLoad: curSettings.oilProLoad / 100,
                     bristleVar: curSettings.oilBristleColorVar / 100,
                     strokeVar: curSettings.oilStrokeColorVar / 100,
+                    pencilTiltBrushEdges: curSettings.pencilTiltBrushEdges,
+                    pencilTiltStrength: curSettings.pencilTiltStrength,
                   }
                 : useGouacheProBrush
                 ? {
@@ -14056,6 +14222,61 @@ export function App() {
                 onChange={(v) => updateSetting('wacomEraserTip', v)}
               />
             </div>
+            <div className="pt-1.5 mt-1.5 border-t border-[#2c2c34]/80">
+              <SwitchControl
+                label="Double-Tap Switch"
+                checked={settings.pencilDoubleTapEnabled}
+                onChange={(v) => updateSetting('pencilDoubleTapEnabled', v)}
+              />
+              {settings.pencilDoubleTapEnabled && (
+                <div className="mt-1.5 space-y-1.5">
+                  <div className="grid grid-cols-3 gap-1">
+                    {PENCIL_DOUBLE_TAP_ACTIONS.map((opt) => {
+                      const active = settings.pencilDoubleTapAction === opt.id;
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => updateSetting('pencilDoubleTapAction', opt.id)}
+                          className={`px-1.5 py-1 rounded-[6px] text-[10px] font-medium border transition-colors cursor-pointer truncate ${
+                            active
+                              ? 'bg-[#3b82f6]/20 border-[#60a5fa] text-[#bfdbfe]'
+                              : 'bg-[#17171c] border-[#2c2c34] text-[#9b9ba8] hover:text-[#e5e7eb] hover:border-[#3e3e4a]'
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                  <SwitchControl
+                    label="Tip Double-Tap (iPad)"
+                    checked={settings.pencilTipDoubleTap}
+                    onChange={(v) => updateSetting('pencilTipDoubleTap', v)}
+                  />
+                  <div className="text-[9.5px] leading-snug text-[#8b8b98] px-0.5">
+                    Uses stylus side button automatically. Turn on Tip Double-Tap for fast canvas double-tap switching on iPadOS Safari.
+                  </div>
+                </div>
+              )}
+            </div>
+            <div className="pt-1.5 mt-1.5 border-t border-[#2c2c34]/80">
+              <SwitchControl
+                label="Tilt Brush Edges"
+                checked={settings.pencilTiltBrushEdges}
+                onChange={(v) => updateSetting('pencilTiltBrushEdges', v)}
+              />
+              {settings.pencilTiltBrushEdges && (
+                <SliderControl
+                  label="Tilt Edge"
+                  value={settings.pencilTiltStrength}
+                  min={0}
+                  max={100}
+                  suffix="%"
+                  onChange={(v) => updateSetting('pencilTiltStrength', v)}
+                />
+              )}
+            </div>
             <div className="pt-1 mt-1 border-t border-[#2c2c34]/80">
               <SwitchControl
                 label="Touch Pick"
@@ -17020,6 +17241,7 @@ export function App() {
             onClearPuppetSession={cancelPuppetSession}
             onSelectionComplete={handleSelectionComplete}
             onBrushStrokeComplete={handleBrushStrokeComplete}
+            onPencilDoubleTap={handlePencilDoubleTap}
             onPickColor={(rgb, done, dirtyColors) => {
               if (dirtyModeRef.current && dirtyColors && dirtyColors.length >= 6) {
                 setFgColor(rgb);

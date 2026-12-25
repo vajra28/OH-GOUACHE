@@ -14,6 +14,10 @@ export interface OilProStrokePoint {
   y: number;
   pressure?: number;
   hasPressure?: boolean;
+  tiltX?: number;
+  tiltY?: number;
+  altitudeAngle?: number;
+  azimuthAngle?: number;
 }
 
 export interface OilProParams {
@@ -59,6 +63,8 @@ export interface OilProParams {
   oilProLoad?: number;
   lassoArchSign?: number | null;
   lassoSpeed?: number | null;
+  pencilTiltBrushEdges?: boolean;
+  pencilTiltStrength?: number;
 }
 
 function makeRng(seed: number): () => number {
@@ -153,9 +159,37 @@ interface ResampledSample {
   ny: number;
   pressure: number;
   hasPressure: boolean;
+  tiltFlatness: number;
+  tiltAzimuth: number;
   progress: number;
   curvature: number;
   dist: number;
+}
+
+function computeTiltSample(
+  tiltX?: number,
+  tiltY?: number,
+  altitudeAngle?: number,
+  azimuthAngle?: number
+): { tiltFlatness: number; tiltAzimuth: number } {
+  const tx = typeof tiltX === 'number' && Number.isFinite(tiltX) ? tiltX : 0;
+  const ty = typeof tiltY === 'number' && Number.isFinite(tiltY) ? tiltY : 0;
+  const hasAlt = typeof altitudeAngle === 'number' && Number.isFinite(altitudeAngle);
+  const alt = hasAlt
+    ? clamp(altitudeAngle as number, 0, Math.PI * 0.5)
+    : Math.atan2(
+        1,
+        Math.hypot(
+          Math.tan(clamp(tx, -89, 89) * (Math.PI / 180)),
+          Math.tan(clamp(ty, -89, 89) * (Math.PI / 180))
+        )
+      );
+  const tiltFlatness = clamp((Math.PI * 0.5 - alt - 0.14) / (Math.PI * 0.36), 0, 1);
+  const tiltAzimuth =
+    typeof azimuthAngle === 'number' && Number.isFinite(azimuthAngle)
+      ? ((azimuthAngle % (Math.PI * 2)) + Math.PI * 2) % (Math.PI * 2)
+      : Math.atan2(ty, tx);
+  return { tiltFlatness, tiltAzimuth };
 }
 
 function resamplePolyline(
@@ -165,6 +199,7 @@ function resamplePolyline(
   if (pts.length === 0) return [];
   if (pts.length === 1) {
     const p = pts[0];
+    const tm = computeTiltSample(p.tiltX, p.tiltY, p.altitudeAngle, p.azimuthAngle);
     return [
       {
         x: p.x,
@@ -175,6 +210,8 @@ function resamplePolyline(
         ny: 1,
         pressure: p.hasPressure ? (p.pressure ?? 0.72) : 0.72,
         hasPressure: Boolean(p.hasPressure),
+        tiltFlatness: tm.tiltFlatness,
+        tiltAzimuth: tm.tiltAzimuth,
         progress: 0.5,
         curvature: 0,
         dist: 0,
@@ -190,6 +227,7 @@ function resamplePolyline(
   }
   if (total < 0.5) {
     const p = pts[0];
+    const tm = computeTiltSample(p.tiltX, p.tiltY, p.altitudeAngle, p.azimuthAngle);
     return [
       {
         x: p.x,
@@ -200,6 +238,8 @@ function resamplePolyline(
         ny: 1,
         pressure: p.hasPressure ? (p.pressure ?? 0.72) : 0.72,
         hasPressure: Boolean(p.hasPressure),
+        tiltFlatness: tm.tiltFlatness,
+        tiltAzimuth: tm.tiltAzimuth,
         progress: 0.5,
         curvature: 0,
         dist: 0,
@@ -217,6 +257,33 @@ function resamplePolyline(
     const t = clamp((d - cum[seg]) / segLen, 0, 1);
     const a = pts[seg];
     const b = pts[seg + 1];
+    const itx = (a.tiltX ?? 0) * (1 - t) + (b.tiltX ?? 0) * t;
+    const ity = (a.tiltY ?? 0) * (1 - t) + (b.tiltY ?? 0) * t;
+    const hasAlt =
+      typeof a.altitudeAngle === 'number' &&
+      Number.isFinite(a.altitudeAngle) &&
+      typeof b.altitudeAngle === 'number' &&
+      Number.isFinite(b.altitudeAngle);
+    const iAlt = hasAlt
+      ? (a.altitudeAngle as number) * (1 - t) + (b.altitudeAngle as number) * t
+      : typeof a.altitudeAngle === 'number' && Number.isFinite(a.altitudeAngle)
+      ? a.altitudeAngle
+      : typeof b.altitudeAngle === 'number' && Number.isFinite(b.altitudeAngle)
+      ? b.altitudeAngle
+      : undefined;
+    let iAz: number | undefined;
+    if (
+      typeof a.azimuthAngle === 'number' &&
+      Number.isFinite(a.azimuthAngle) &&
+      typeof b.azimuthAngle === 'number' &&
+      Number.isFinite(b.azimuthAngle)
+    ) {
+      let dAz = (b.azimuthAngle as number) - (a.azimuthAngle as number);
+      while (dAz > Math.PI) dAz -= Math.PI * 2;
+      while (dAz < -Math.PI) dAz += Math.PI * 2;
+      iAz = (a.azimuthAngle as number) + dAz * t;
+    }
+    const tm = computeTiltSample(itx, ity, iAlt, iAz);
     out.push({
       x: a.x + (b.x - a.x) * t,
       y: a.y + (b.y - a.y) * t,
@@ -226,6 +293,8 @@ function resamplePolyline(
       ny: 1,
       pressure: (a.hasPressure ? (a.pressure ?? 0.75) : 0.75) * (1 - t) + (b.hasPressure ? (b.pressure ?? 0.75) : 0.75) * t,
       hasPressure: Boolean(a.hasPressure || b.hasPressure),
+      tiltFlatness: tm.tiltFlatness,
+      tiltAzimuth: tm.tiltAzimuth,
       progress: i / count,
       curvature: 0,
       dist: d,
@@ -377,6 +446,8 @@ export function oilProPaint(p: OilProParams): Uint8Array {
     oilProMix = 62,
     oilProLoad = 74,
     lassoArchSign = null,
+    pencilTiltBrushEdges = true,
+    pencilTiltStrength = 75,
   } = p;
 
   const N = W * H;
@@ -396,6 +467,9 @@ export function oilProPaint(p: OilProParams): Uint8Array {
   const bodyN = clamp(oilProBody > 1 ? oilProBody / 100 : oilProBody, 0, 1);
   const mixN = clamp(oilProMix > 1 ? oilProMix / 100 : oilProMix, 0, 1);
   const loadN = clamp(oilProLoad > 1 ? oilProLoad / 100 : oilProLoad, 0.05, 1);
+  const tiltStrengthN = pencilTiltBrushEdges
+    ? clamp(pencilTiltStrength > 1 ? pencilTiltStrength / 100 : pencilTiltStrength, 0, 1)
+    : 0;
   const dryN = clamp(dry, 0, 1);
   const edgeN = clamp(edge, 0, 1);
   const masterOp = clamp(opacity, 0.04, 1);
@@ -610,9 +684,38 @@ export function oilProPaint(p: OilProParams): Uint8Array {
       const exitT = clamp((1 - sp.progress) / (isFlatChisel ? 0.05 : isFilbert || isGlaze ? 0.12 : 0.08), isFlatChisel ? 0.88 : 0.2, 1);
       const tipProfile = Math.min(entryT, exitT);
       const splayPressure = 1 + (pNorm - 0.55) * 0.58 * splayN;
+      const tiltAmt =
+        tiltStrengthN > 0.001 && sp.tiltFlatness > 0.04
+          ? sp.tiltFlatness * tiltStrengthN
+          : 0;
+      const tiltWidthMul = 1 + tiltAmt * 1.15;
+      let effNx = sp.nx;
+      let effNy = sp.ny;
+      if (tiltAmt > 0.01) {
+        // Align brush ribbon edge smoothly with tilted Pencil shaft direction for authentic side-of-brush marks
+        let tiltEdgeX = -Math.sin(sp.tiltAzimuth);
+        let tiltEdgeY = Math.cos(sp.tiltAzimuth);
+        if (tiltEdgeX * sp.nx + tiltEdgeY * sp.ny < 0) {
+          tiltEdgeX = -tiltEdgeX;
+          tiltEdgeY = -tiltEdgeY;
+        }
+        const blend = clamp(tiltAmt * 0.65, 0, 0.72);
+        const mx = sp.nx * (1 - blend) + tiltEdgeX * blend;
+        const my = sp.ny * (1 - blend) + tiltEdgeY * blend;
+        const ml = Math.hypot(mx, my);
+        if (ml > 1e-4) {
+          effNx = mx / ml;
+          effNy = my / ml;
+        }
+      }
       const effHalfW = Math.max(
         1.2,
-        baseRadius * styleWidthMul * sizeScale * splayPressure * (isFlatChisel ? 0.93 + tipProfile * 0.07 : 0.76 + tipProfile * 0.24)
+        baseRadius *
+          styleWidthMul *
+          sizeScale *
+          splayPressure *
+          tiltWidthMul *
+          (isFlatChisel ? 0.93 + tipProfile * 0.07 : 0.76 + tipProfile * 0.24)
       );
 
       const opPressure = sp.hasPressure ? (1 - pOpN) + pOpN * Math.pow(pNorm, 0.8) : 1;
@@ -643,8 +746,8 @@ export function oilProPaint(p: OilProParams): Uint8Array {
         // Splay deflection increases naturally with pressure & depletion
         const fanOut = (1 + progDeplete * 0.24 * splayN) * (1 + (1 - filStiff[f]) * 0.14 * splayN);
         const lat = filOffset[f] * effHalfW * fanOut + bendShift * (1 - filStiff[f] * 0.4) + Math.sin(sp.progress * 11 + f * 1.7) * filDrift[f] * effHalfW;
-        const px = sp.x + sp.nx * lat - sp.tx * edgeLag;
-        const py = sp.y + sp.ny * lat - sp.ty * edgeLag;
+        const px = sp.x + effNx * lat - sp.tx * edgeLag;
+        const py = sp.y + effNy * lat - sp.ty * edgeLag;
 
         const ix = Math.round(px);
         const iy = Math.round(py);
@@ -737,8 +840,10 @@ export function oilProPaint(p: OilProParams): Uint8Array {
             if (prof <= 0) continue;
 
             // Canvas weave tooth skip intensifies smoothly as filament dries or Dry slider increases
+            // When tilted, outer heel edge breaks up gently over canvas valleys while inner toe stays sharper
+            const tiltHeelDry = tiltAmt > 0.01 ? tiltAmt * (0.08 + clamp(absU * 0.9, 0, 1) * 0.24) : 0;
             const tooth = sampleTooth(xx, yy);
-            const localDry = dryMask ? clamp(dryN + (dryMask[kIdx] - 0.5) * 0.35, 0, 1) : dryN;
+            const localDry = dryMask ? clamp(dryN + (dryMask[kIdx] - 0.5) * 0.35 + tiltHeelDry, 0, 1) : clamp(dryN + tiltHeelDry, 0, 1);
             const skipThresh = clamp(
               (localDry * 0.72 + dryPressure * 0.55 + skipBase) * styleDryMul * 0.68 - 0.14,
               0,

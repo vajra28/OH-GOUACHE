@@ -7,6 +7,7 @@ import {
   Eye,
   EyeOff,
   Grid2x2,
+  GripHorizontal,
   Layers,
   Lock,
   Pin,
@@ -18,6 +19,30 @@ import {
 import { LayerMeta } from '../types/studio';
 import { clamp } from '../engine/gouacheEngine';
 import { SliderControl } from './BrushStudioControls';
+
+const LAYERS_DOCK_POS_KEY = 'gouache_layers_dock_pos_v1';
+
+function readStoredDockPos(): { x: number; y: number } | null {
+  try {
+    const raw = window.localStorage.getItem(LAYERS_DOCK_POS_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as { x?: unknown; y?: unknown };
+    if (typeof parsed.x === 'number' && Number.isFinite(parsed.x) && typeof parsed.y === 'number' && Number.isFinite(parsed.y)) {
+      return { x: parsed.x, y: parsed.y };
+    }
+  } catch {}
+  return null;
+}
+
+function writeStoredDockPos(pos: { x: number; y: number } | null): void {
+  try {
+    if (!pos) {
+      window.localStorage.removeItem(LAYERS_DOCK_POS_KEY);
+    } else {
+      window.localStorage.setItem(LAYERS_DOCK_POS_KEY, JSON.stringify({ x: Math.round(pos.x), y: Math.round(pos.y) }));
+    }
+  } catch {}
+}
 
 interface FloatingLayersDockProps {
   layers: LayerMeta[];
@@ -150,9 +175,11 @@ export const FloatingLayersDock: React.FC<FloatingLayersDockProps> = ({
   onChangePaperUnderpaintColor,
 }) => {
   const dockRef = useRef<HTMLDivElement>(null);
-  const [pinned, setPinned] = useState(true);
+  const gripRef = useRef<HTMLDivElement>(null);
+  const [pinned, setPinned] = useState(false);
   const pinnedRef = useRef(pinned);
   pinnedRef.current = pinned;
+  const [isDragging, setIsDragging] = useState(false);
 
   const [optionsOpen, setOptionsOpen] = useState(false);
   const [textureOpen, setTextureOpen] = useState(false);
@@ -161,31 +188,37 @@ export const FloatingLayersDock: React.FC<FloatingLayersDockProps> = ({
     shiftX: 0,
     shiftY: 0,
   });
-  const posRef = useRef<{ x: number; y: number } | null>(null);
+  const posRef = useRef<{ x: number; y: number } | null>(readStoredDockPos());
   const dragStateRef = useRef<{
     pointerId: number;
+    captureEl: HTMLElement | null;
     startClientX: number;
     startClientY: number;
     origX: number;
     origY: number;
     moved: boolean;
+    fromGrip: boolean;
     pw: number;
     ph: number;
     ew: number;
     eh: number;
   } | null>(null);
+  const rafMoveRef = useRef<number>(0);
+  const pendingCoordsRef = useRef<{ x: number; y: number } | null>(null);
   const suppressNextClickRef = useRef(false);
   const suppressTimerRef = useRef<number | null>(null);
 
   const safeInsetsRef = useRef<{ top: number; right: number; bottom: number; left: number }>({
     top: 8,
     right: 8,
-    bottom: 8,
+    bottom: 10,
     left: 8,
   });
+  const insetsMeasuredRef = useRef(false);
 
-  const measureSafeInsets = useCallback(() => {
+  const measureSafeInsets = useCallback((force = false) => {
     if (typeof document === 'undefined') return safeInsetsRef.current;
+    if (insetsMeasuredRef.current && !force) return safeInsetsRef.current;
     const probe = document.createElement('div');
     probe.style.cssText =
       'position:fixed;visibility:hidden;pointer-events:none;top:0;left:0;width:0;height:0;' +
@@ -200,6 +233,7 @@ export const FloatingLayersDock: React.FC<FloatingLayersDockProps> = ({
     };
     probe.remove();
     safeInsetsRef.current = next;
+    insetsMeasuredRef.current = true;
     return next;
   }, []);
 
@@ -230,30 +264,35 @@ export const FloatingLayersDock: React.FC<FloatingLayersDockProps> = ({
       shiftY = ph - ins.bottom - (y + POP_H);
     }
 
-    setPopoverAlign({ side, shiftX: Math.round(shiftX), shiftY: Math.round(shiftY) });
+    setPopoverAlign((prev) =>
+      prev.side === side && prev.shiftX === Math.round(shiftX) && prev.shiftY === Math.round(shiftY)
+        ? prev
+        : { side, shiftX: Math.round(shiftX), shiftY: Math.round(shiftY) }
+    );
   }, []);
 
   const applyTransform = useCallback(
     (x: number, y: number, pw?: number, ph?: number, ew?: number) => {
       const el = dockRef.current;
       if (!el) return;
-      el.style.transform = `translate3d(${Math.round(x)}px, ${Math.round(y)}px, 0)`;
+      el.style.transform = `translate3d(${x.toFixed(1)}px, ${y.toFixed(1)}px, 0)`;
       if (typeof pw === 'number' && pw > 0 && typeof ph === 'number' && ph > 0) {
-        computePopoverAlign(x, y, pw, ph, ew ?? (el.offsetWidth || 56));
+        computePopoverAlign(x, y, pw, ph, ew ?? (el.offsetWidth || 62));
       }
     },
     [computePopoverAlign]
   );
 
-  // Cancel any active drag & release pointer capture immediately whenever pinned becomes true
+  // Cancel any non-grip drag immediately whenever pinned becomes true
   useEffect(() => {
     if (pinned) {
       const ds = dragStateRef.current;
-      dragStateRef.current = null;
-      if (ds && dockRef.current) {
+      if (ds && !ds.fromGrip) {
+        dragStateRef.current = null;
+        setIsDragging(false);
         try {
-          if (dockRef.current.hasPointerCapture?.(ds.pointerId)) {
-            dockRef.current.releasePointerCapture(ds.pointerId);
+          if (ds.captureEl?.hasPointerCapture?.(ds.pointerId)) {
+            ds.captureEl.releasePointerCapture(ds.pointerId);
           }
         } catch {}
       }
@@ -282,14 +321,15 @@ export const FloatingLayersDock: React.FC<FloatingLayersDockProps> = ({
     const parent = el?.parentElement;
     if (!el || !parent) return;
 
-    const syncBounds = () => {
+    const syncBounds = (forceInsets = false) => {
+      if (dragStateRef.current?.moved) return;
       const pw = parent.clientWidth;
       const ph = parent.clientHeight;
-      const ew = el.offsetWidth || 58;
-      const eh = el.offsetHeight || 210;
+      const ew = el.offsetWidth || 62;
+      const eh = el.offsetHeight || 226;
       if (pw <= 0 || ph <= 0) return;
 
-      const ins = measureSafeInsets();
+      const ins = measureSafeInsets(forceInsets);
       const maxX = Math.max(ins.left, pw - ew - ins.right);
       const maxY = Math.max(ins.top, ph - eh - ins.bottom);
       const cur = posRef.current;
@@ -302,29 +342,49 @@ export const FloatingLayersDock: React.FC<FloatingLayersDockProps> = ({
       applyTransform(next.x, next.y, pw, ph, ew);
     };
 
-    syncBounds();
-    const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(syncBounds) : null;
+    const onResize = () => syncBounds(true);
+
+    syncBounds(true);
+    const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(() => syncBounds(false)) : null;
     ro?.observe(parent);
     ro?.observe(el);
-    window.addEventListener('resize', syncBounds);
+    window.addEventListener('resize', onResize);
+    window.addEventListener('orientationchange', onResize);
     return () => {
       ro?.disconnect();
-      window.removeEventListener('resize', syncBounds);
+      window.removeEventListener('resize', onResize);
+      window.removeEventListener('orientationchange', onResize);
     };
   }, [visible, layers.length, defaultTopOffset, anchorBottom, applyTransform, measureSafeInsets]);
 
-  useEffect(() => {
-    const clearDrag = (pointerId?: number) => {
+  const flushPendingTransform = useCallback(() => {
+    rafMoveRef.current = 0;
+    const pt = pendingCoordsRef.current;
+    if (!pt || !dockRef.current) return;
+    pendingCoordsRef.current = null;
+    dockRef.current.style.transform = `translate3d(${pt.x.toFixed(1)}px, ${pt.y.toFixed(1)}px, 0)`;
+  }, []);
+
+  const endActiveDrag = useCallback(
+    (pointerId?: number) => {
       const ds = dragStateRef.current;
       if (!ds) return;
       if (pointerId !== undefined && ds.pointerId !== pointerId) return;
+
+      if (rafMoveRef.current) {
+        cancelAnimationFrame(rafMoveRef.current);
+        flushPendingTransform();
+      }
+
+      try {
+        if (ds.captureEl?.hasPointerCapture?.(ds.pointerId)) {
+          ds.captureEl.releasePointerCapture(ds.pointerId);
+        }
+      } catch {}
+
       if (ds.moved) {
-        try {
-          if (dockRef.current?.hasPointerCapture?.(ds.pointerId)) {
-            dockRef.current.releasePointerCapture(ds.pointerId);
-          }
-        } catch {}
         if (posRef.current) {
+          writeStoredDockPos(posRef.current);
           computePopoverAlign(posRef.current.x, posRef.current.y, ds.pw, ds.ph, ds.ew);
         }
         suppressNextClickRef.current = true;
@@ -332,55 +392,77 @@ export const FloatingLayersDock: React.FC<FloatingLayersDockProps> = ({
         suppressTimerRef.current = window.setTimeout(() => {
           suppressNextClickRef.current = false;
           suppressTimerRef.current = null;
-        }, 120);
+        }, 140);
       }
-      dragStateRef.current = null;
-    };
 
-    const onMove = (e: PointerEvent) => {
+      dragStateRef.current = null;
+      setIsDragging(false);
+    },
+    [computePopoverAlign, flushPendingTransform]
+  );
+
+  const handleDragMove = useCallback(
+    (e: PointerEvent | React.PointerEvent) => {
       const ds = dragStateRef.current;
       if (!ds || ds.pointerId !== e.pointerId) return;
-      if (pinnedRef.current || (e.pointerType === 'mouse' && e.buttons === 0)) {
-        clearDrag(e.pointerId);
+      if (!ds.fromGrip && pinnedRef.current) {
+        endActiveDrag(e.pointerId);
+        return;
+      }
+      if (e.pointerType === 'mouse' && e.buttons === 0) {
+        endActiveDrag(e.pointerId);
         return;
       }
 
       const dx = e.clientX - ds.startClientX;
       const dy = e.clientY - ds.startClientY;
       if (!ds.moved) {
-        if (Math.hypot(dx, dy) < 6) return;
+        // Grip starts dragging immediately with almost zero deadzone; body uses tiny 4px slop so taps stay crisp
+        const threshold = ds.fromGrip ? 1.5 : 4;
+        if (Math.hypot(dx, dy) < threshold) return;
         ds.moved = true;
-        try {
-          dockRef.current?.setPointerCapture(e.pointerId);
-        } catch {}
+        setIsDragging(true);
+        if (!ds.fromGrip && dockRef.current && !ds.captureEl) {
+          try {
+            dockRef.current.setPointerCapture(e.pointerId);
+            ds.captureEl = dockRef.current;
+          } catch {}
+        }
       }
 
+      e.preventDefault();
       const ins = safeInsetsRef.current;
       const maxX = Math.max(ins.left, ds.pw - ds.ew - ins.right);
       const maxY = Math.max(ins.top, ds.ph - ds.eh - ins.bottom);
       const nx = clamp(ds.origX + dx, ins.left, maxX);
       const ny = clamp(ds.origY + dy, ins.top, maxY);
       posRef.current = { x: nx, y: ny };
-      if (dockRef.current) {
-        dockRef.current.style.transform = `translate3d(${Math.round(nx)}px, ${Math.round(ny)}px, 0)`;
+      pendingCoordsRef.current = { x: nx, y: ny };
+      if (!rafMoveRef.current) {
+        rafMoveRef.current = requestAnimationFrame(flushPendingTransform);
       }
-    };
+    },
+    [endActiveDrag, flushPendingTransform]
+  );
 
-    const onUp = (e: PointerEvent) => clearDrag(e.pointerId);
-    const onBlur = () => clearDrag();
+  useEffect(() => {
+    const onMove = (e: PointerEvent) => handleDragMove(e);
+    const onUp = (e: PointerEvent) => endActiveDrag(e.pointerId);
+    const onBlur = () => endActiveDrag();
 
-    window.addEventListener('pointermove', onMove, { passive: true });
+    window.addEventListener('pointermove', onMove, { passive: false });
     window.addEventListener('pointerup', onUp);
     window.addEventListener('pointercancel', onUp);
     window.addEventListener('blur', onBlur);
     return () => {
+      if (rafMoveRef.current) cancelAnimationFrame(rafMoveRef.current);
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onUp);
       window.removeEventListener('pointercancel', onUp);
       window.removeEventListener('blur', onBlur);
       if (suppressTimerRef.current !== null) window.clearTimeout(suppressTimerRef.current);
     };
-  }, [computePopoverAlign]);
+  }, [handleDragMove, endActiveDrag]);
 
   if (!visible) return null;
 
@@ -388,50 +470,87 @@ export const FloatingLayersDock: React.FC<FloatingLayersDockProps> = ({
   const activeIdx = activeLayer ? layers.findIndex((l) => l.id === activeLayer.id) : -1;
   const displayLayers = [...layers].reverse();
 
-  const startDrag = (e: React.PointerEvent<HTMLDivElement>) => {
+  const beginDrag = (e: React.PointerEvent<HTMLElement>, fromGrip: boolean) => {
     e.stopPropagation();
     suppressNextClickRef.current = false;
-    if (pinnedRef.current) return;
+    if (!fromGrip && pinnedRef.current) return;
     if (e.pointerType === 'mouse' && e.button !== 0) return;
     if (e.button !== 0 && e.pointerType !== 'pen' && e.pointerType !== 'touch') return;
     const el = dockRef.current;
     const parent = el?.parentElement;
     if (!el || !parent) return;
-    const cur = posRef.current ?? { x: Math.max(8, parent.clientWidth - (el.offsetWidth || 58) - 8), y: 12 };
+
+    const pw = parent.clientWidth;
+    const ph = parent.clientHeight;
+    const ew = el.offsetWidth || 62;
+    const eh = el.offsetHeight || 226;
+    const cur = posRef.current ?? { x: Math.max(8, pw - ew - 8), y: 12 };
+
+    let captureEl: HTMLElement | null = null;
+    if (fromGrip) {
+      e.preventDefault();
+      // Immediate pointer capture on the grip bar prevents Safari/Android from ever stealing the drag
+      try {
+        e.currentTarget.setPointerCapture(e.pointerId);
+        captureEl = e.currentTarget;
+      } catch {}
+    }
+
     dragStateRef.current = {
       pointerId: e.pointerId,
+      captureEl,
       startClientX: e.clientX,
       startClientY: e.clientY,
       origX: cur.x,
       origY: cur.y,
-      moved: false,
-      pw: parent.clientWidth,
-      ph: parent.clientHeight,
-      ew: el.offsetWidth || 58,
-      eh: el.offsetHeight || 210,
+      moved: fromGrip,
+      fromGrip,
+      pw,
+      ph,
+      ew,
+      eh,
     };
+    if (fromGrip) {
+      setIsDragging(true);
+    }
+  };
+
+  const resetDockPosition = () => {
+    const el = dockRef.current;
+    const parent = el?.parentElement;
+    if (!el || !parent) return;
+    const pw = parent.clientWidth;
+    const ph = parent.clientHeight;
+    const ew = el.offsetWidth || 62;
+    const eh = el.offsetHeight || 226;
+    const ins = measureSafeInsets(false);
+    const maxX = Math.max(ins.left, pw - ew - ins.right);
+    const maxY = Math.max(ins.top, ph - eh - ins.bottom);
+    const next = { x: maxX, y: anchorBottom ? maxY : clamp(defaultTopOffset, ins.top, maxY) };
+    posRef.current = next;
+    writeStoredDockPos(null);
+    applyTransform(next.x, next.y, pw, ph, ew);
   };
 
   return (
     <div
       ref={dockRef}
       style={{ left: 0, top: 0, willChange: 'transform' }}
-      onPointerDown={startDrag}
-      onPointerMove={(e) => e.stopPropagation()}
-      onPointerUp={(e) => e.stopPropagation()}
+      onPointerDown={(e) => beginDrag(e, false)}
+      onPointerMove={(e) => {
+        e.stopPropagation();
+        handleDragMove(e);
+      }}
+      onPointerUp={(e) => {
+        e.stopPropagation();
+        endActiveDrag(e.pointerId);
+      }}
       onPointerCancel={(e) => {
         e.stopPropagation();
-        if (dragStateRef.current?.pointerId === e.pointerId) {
-          dragStateRef.current = null;
-        }
-      }}
-      onLostPointerCapture={(e) => {
-        if (dragStateRef.current?.pointerId === e.pointerId) {
-          dragStateRef.current = null;
-        }
+        endActiveDrag(e.pointerId);
       }}
       className={`absolute z-30 flex items-start touch-none select-none ${
-        pinned ? 'cursor-default' : 'cursor-grab active:cursor-grabbing'
+        isDragging ? 'cursor-grabbing' : pinned ? 'cursor-default' : 'cursor-grab'
       }`}
     >
       {/* Side Layer Options Popover */}
@@ -448,7 +567,7 @@ export const FloatingLayersDock: React.FC<FloatingLayersDockProps> = ({
                 : undefined,
           }}
           className={`absolute top-0 w-[224px] bg-[#1e1e25] border border-[#3a3a46] rounded-xl p-2.5 shadow-[0_12px_32px_rgba(0,0,0,0.75)] cursor-default touch-none ${
-            popoverAlign.side === 'left' ? 'right-[64px]' : 'left-[64px]'
+            popoverAlign.side === 'left' ? 'right-[70px]' : 'left-[70px]'
           }`}
         >
           <div className="flex items-center justify-between gap-2 pb-1.5 mb-1.5 border-b border-[#2e2e38]">
@@ -592,7 +711,7 @@ export const FloatingLayersDock: React.FC<FloatingLayersDockProps> = ({
                 : undefined,
           }}
           className={`absolute bottom-0 w-[232px] bg-[#1e1e25] border border-[#3a3a46] rounded-xl p-2.5 shadow-[0_12px_32px_rgba(0,0,0,0.75)] cursor-default touch-none ${
-            popoverAlign.side === 'left' ? 'right-[64px]' : 'left-[64px]'
+            popoverAlign.side === 'left' ? 'right-[70px]' : 'left-[70px]'
           }`}
         >
           <div className="flex items-center justify-between gap-2 pb-2 mb-2 border-b border-[#2e2e38]">
@@ -718,18 +837,60 @@ export const FloatingLayersDock: React.FC<FloatingLayersDockProps> = ({
       )}
 
       {/* Compact Square Floating Dock */}
-      <div className="w-[56px] bg-[#2a2a31] border border-[#42424d] rounded-[12px] p-1.5 shadow-[0_8px_22px_rgba(0,0,0,0.6)] flex flex-col items-center gap-1.5">
+      <div
+        className={`w-[62px] bg-[#2a2a31] border rounded-[13px] overflow-hidden flex flex-col items-center transition-shadow duration-100 ${
+          isDragging
+            ? 'border-[#6da1ff] shadow-[0_16px_38px_rgba(0,0,0,0.85),0_0_0_1px_rgba(69,132,243,0.45)]'
+            : 'border-[#42424d] shadow-[0_8px_22px_rgba(0,0,0,0.6)]'
+        }`}
+      >
+        {/* Dedicated generous top drag grip bar — ALWAYS draggable even when pinned; double-tap to reset corner */}
+        <div
+          ref={gripRef}
+          role="slider"
+          aria-label="Drag layers panel"
+          aria-valuetext={isDragging ? 'Dragging' : 'Ready to drag'}
+          tabIndex={0}
+          onPointerDown={(e) => beginDrag(e, true)}
+          onPointerMove={(e) => {
+            e.stopPropagation();
+            handleDragMove(e);
+          }}
+          onPointerUp={(e) => {
+            e.stopPropagation();
+            endActiveDrag(e.pointerId);
+          }}
+          onPointerCancel={(e) => {
+            e.stopPropagation();
+            endActiveDrag(e.pointerId);
+          }}
+          onDoubleClick={(e) => {
+            e.stopPropagation();
+            resetDockPosition();
+          }}
+          title="Grab & drag to move Layers panel (double-tap to reset)"
+          className={`w-full h-[24px] flex items-center justify-center border-b touch-none select-none shrink-0 transition-colors ${
+            isDragging
+              ? 'bg-[#4584f3] border-[#7fb0ff] text-white cursor-grabbing'
+              : 'bg-[#35353f] hover:bg-[#40404d] border-white/10 text-[#b4b9c8] hover:text-white cursor-grab'
+          }`}
+        >
+          <GripHorizontal className="w-4 h-4 pointer-events-none" />
+        </div>
+
+        <div className="w-full p-1.5 flex flex-col items-center gap-1.5">
         {/* Top Control Row: Pin + Circle Options */}
-        <div className="w-full flex items-center justify-between px-0.5 pt-0.5">
+        <div className="w-full flex items-center justify-between px-0.5">
           <button
             type="button"
             onPointerDown={(e) => e.stopPropagation()}
             onClick={(e) => {
               e.stopPropagation();
               dragStateRef.current = null;
+              setIsDragging(false);
               setPinned((p) => !p);
             }}
-            title={pinned ? 'Pinned (Locked) — Tap to Unpin & Drag' : 'Unpinned — Drag Anywhere or Tap to Pin'}
+            title={pinned ? 'Pinned (thumbnails locked) — Drag top grip bar or tap to unpin' : 'Unpinned — Drag anywhere or tap to lock thumbnails'}
             aria-label={pinned ? 'Unpin Layers Dock' : 'Pin Layers Dock'}
             aria-pressed={pinned}
             className={`w-6 h-6 rounded-md flex items-center justify-center cursor-pointer transition-colors ${
@@ -877,6 +1038,7 @@ export const FloatingLayersDock: React.FC<FloatingLayersDockProps> = ({
             {wetPaper ? <Droplets className="w-2.5 h-2.5 shrink-0" /> : <Grid2x2 className="w-2.5 h-2.5 shrink-0" />}
             <span>Paper</span>
           </button>
+        </div>
         </div>
       </div>
     </div>
