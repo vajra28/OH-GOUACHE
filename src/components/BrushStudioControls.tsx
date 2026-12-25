@@ -17,7 +17,7 @@ import {
   rgbToLab,
 } from '../utils/colorTemp';
 import { dirtyRibbonToGradient } from '../utils/dirtyPatchSampler';
-import { ChevronDown, ChevronUp, GripHorizontal, Lock, Palette, SlidersHorizontal, Unlock, X } from 'lucide-react';
+import { ChevronDown, ChevronUp, Contrast, GripHorizontal, Lock, Palette, SlidersHorizontal, Unlock, X } from 'lucide-react';
 
 export type ColorPanelMode = 'hsb' | 'wheel' | 'lab';
 
@@ -1538,6 +1538,8 @@ interface PigmentColorDockProps {
   compact?: boolean;
   phoneMode?: 'none' | 'portrait' | 'landscape';
   onClose?: () => void;
+  grayscalePreview?: boolean;
+  onToggleGrayscalePreview?: () => void;
 }
 
 export const PigmentColorDock: React.FC<PigmentColorDockProps> = ({
@@ -1557,6 +1559,8 @@ export const PigmentColorDock: React.FC<PigmentColorDockProps> = ({
   compact = false,
   phoneMode = 'none',
   onClose,
+  grayscalePreview = false,
+  onToggleGrayscalePreview,
 }) => {
   const isPhoneFloating = phoneMode !== 'none';
   const [wheelOpen, setWheelOpen] = useState(false);
@@ -2141,7 +2145,25 @@ export const PigmentColorDock: React.FC<PigmentColorDockProps> = ({
         >
           <div className="flex items-center gap-1 min-w-0">
             <GripHorizontal className="w-3.5 h-3.5 text-[#7a7e8f] shrink-0" />
-            <div onPointerDown={(e) => e.stopPropagation()}>{modeDropdownEl}</div>
+            <div onPointerDown={(e) => e.stopPropagation()} className="flex items-center gap-1">
+              {modeDropdownEl}
+              {onToggleGrayscalePreview && (
+                <button
+                  type="button"
+                  onClick={onToggleGrayscalePreview}
+                  aria-pressed={grayscalePreview}
+                  title={grayscalePreview ? 'B&W Value Check: On (click to restore color)' : 'B&W Value Check (view artwork in grayscale)'}
+                  className={`h-[18px] px-1.5 rounded-md border text-[8.5px] font-semibold uppercase tracking-wide inline-flex items-center gap-0.5 cursor-pointer transition-colors ${
+                    grayscalePreview
+                      ? 'bg-[#e8eaef] border-white text-[#121216] shadow-[0_0_8px_rgba(255,255,255,0.35)]'
+                      : 'bg-[#1e1e25] border-[#31313d] text-[#cfd2dc] hover:text-white hover:border-[#444454]'
+                  }`}
+                >
+                  <Contrast className="w-2.5 h-2.5 shrink-0" />
+                  <span>B&amp;W</span>
+                </button>
+              )}
+            </div>
             <span className="text-[9px] font-mono text-[#7c8090] truncate">
               {activeHex}
             </span>
@@ -2481,6 +2503,22 @@ export const PigmentColorDock: React.FC<PigmentColorDockProps> = ({
               </button>
             )}
             {modeDropdownEl}
+            {onToggleGrayscalePreview && (
+              <button
+                type="button"
+                onClick={onToggleGrayscalePreview}
+                aria-pressed={grayscalePreview}
+                title={grayscalePreview ? 'B&W Value Check: On (click to restore color)' : 'B&W Value Check (view artwork in grayscale)'}
+                className={`${compact ? 'w-[44px] h-[18px] text-[8.5px]' : 'w-[54px] h-[20px] text-[9px]'} rounded-md border font-semibold uppercase tracking-wide inline-flex items-center justify-center gap-0.5 cursor-pointer transition-colors ${
+                  grayscalePreview
+                    ? 'bg-[#e8eaef] border-white text-[#121216] shadow-[0_0_10px_rgba(255,255,255,0.38)]'
+                    : 'bg-[#1e1e25] border-[#31313d] text-[#cfd2dc] hover:text-white hover:border-[#444454]'
+                }`}
+              >
+                <Contrast className="w-2.5 h-2.5 shrink-0" />
+                <span>B&amp;W</span>
+              </button>
+            )}
           </div>
 
           {/* Mode-Switched Controls: HSB Sliders | Color Wheel | LAB Sliders + Cool <-> Warm */}

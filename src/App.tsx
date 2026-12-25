@@ -152,6 +152,12 @@ import { DraggablePanel } from './components/DraggablePanel';
 import { PhoneStudioHud } from './components/PhoneStudioHud';
 import { ActiveToolLiveBar } from './components/ActiveToolLiveBar';
 import { TipVisualizer } from './components/TipVisualizer';
+import { StylusScrollArea } from './components/StylusScrollArea';
+import {
+  isBrushTool,
+  isShapeTool,
+  resolveActiveToolContext,
+} from './utils/activeToolContext';
 import { AnimationTimeline, AnimationTimelineHandle } from './components/AnimationTimeline';
 import { PaintMixTraySim } from './engine/paintMixTrayEngine';
 import {
@@ -434,28 +440,29 @@ function decodeRgbaRle(src: Uint8Array, expectedBytes: number): Uint8Array {
 
 type StudioTabId = 'paint' | 'presets' | 'brush' | 'edge' | 'spen' | 'rig';
 
-function computeDefaultPortraitDocSize(): { w: number; h: number } {
-  if (typeof window === 'undefined') return { w: 1570, h: 2200 };
-  const vw = Math.max(320, window.innerWidth || 1080);
-  const vh = Math.max(320, window.innerHeight || 1920);
+function computeDefaultLandscapeDocSize(): { w: number; h: number } {
+  if (typeof window === 'undefined') return { w: 2200, h: 1240 };
+  const vw = Math.max(320, window.innerWidth || 1920);
+  const vh = Math.max(320, window.innerHeight || 1080);
   const shortSide = Math.min(vw, vh);
   const longSide = Math.max(vw, vh);
-  // Match screen aspect ratio in portrait orientation, clamped to natural sketchbook proportions
-  const ratio = clamp(shortSide / longSide, 0.46, 0.78);
+  // Default to widescreen horizontal orientation (16:9 fallback, clamped cleanly)
+  const ratio = clamp(shortSide / longSide, 0.5, 0.65);
   const isPhoneScreen = vw < 768 || vh < 540;
   const maxLongEdge = isPhoneScreen ? 1920 : 2200;
-  const h = Math.round(maxLongEdge / 2) * 2;
-  const w = Math.max(860, Math.round((maxLongEdge * ratio) / 2) * 2);
+  const w = Math.round(maxLongEdge / 2) * 2;
+  const h = Math.max(960, Math.round((maxLongEdge * ratio) / 2) * 2);
   return { w, h };
 }
 
 const CANVAS_SIZES = [
-  { label: 'Portrait HD', w: 1570, h: 2200 },
+  { label: 'Widescreen 16:9', w: 2200, h: 1240 },
   { label: 'Landscape HD', w: 2200, h: 1570 },
+  { label: 'Portrait HD', w: 1570, h: 2200 },
   { label: '4:3 Studio', w: 2400, h: 1800 },
   { label: 'Square 2.5K', w: 2400, h: 2400 },
   { label: '4K Ultra', w: 3200, h: 2200 },
-  { label: 'Fast Mobile', w: 1140, h: 1600 },
+  { label: 'Fast Mobile', w: 1600, h: 1140 },
 ];
 
 function sanitizeBrushSettings(raw: Partial<BrushSettings>): BrushSettings {
@@ -906,9 +913,9 @@ function mapStudioToolToPsTool(tool: ToolId): PsToolId | null {
 export function App() {
   const [docSize, setDocSize] = useState<{ w: number; h: number }>(() => {
     if (typeof window !== 'undefined' && detectPhotoshopHost() === null) {
-      return computeDefaultPortraitDocSize();
+      return computeDefaultLandscapeDocSize();
     }
-    return { w: 1570, h: 2200 };
+    return { w: 2200, h: 1240 };
   });
   const [tool, setTool] = useState<ToolId>('lasso');
   const [fgColor, setFgColor] = useState<[number, number, number]>([38, 94, 168]);
@@ -935,6 +942,9 @@ export function App() {
   const [mobileBottomTab, setMobileBottomTab] = useState<StudioTabId | null>(null);
   // Phone landscape side rail active tab (collapsed by default for max rotated canvas)
   const [landscapeSideTab, setLandscapeSideTab] = useState<StudioTabId | null>(null);
+  // Show only the active tool/mode/FX settings by default (user can reveal all modes with one tap)
+  const [showAllToolSettings, setShowAllToolSettings] = useState(false);
+  const [grayscalePreview, setGrayscalePreview] = useState(false);
 
   const { mode: layoutMode } = useViewportLayout();
   const isPhonePortrait = layoutMode === 'phone-portrait';
@@ -1126,6 +1136,8 @@ export function App() {
   tapeStripsRef.current = tapeStrips;
   const tapeMaskRef = useRef<Uint8Array | null>(null);
   const lastDrawToolBeforeTapeRef = useRef<ToolId>('brushTool');
+  const lastShapeToolRef = useRef<ToolId>('lasso');
+  const lastBrushToolRef = useRef<ToolId>('brushTool');
   const psPenStatusTimerRef = useRef<number | null>(null);
   const flashPenStatus = useCallback((text: string) => {
     setPsPenStatus(text);
@@ -2124,6 +2136,11 @@ export function App() {
       if (nextTool !== 'tapeTool' && nextTool !== 'eyedropper' && nextTool !== 'puppetTool') {
         lastDrawToolBeforeTapeRef.current = nextTool;
       }
+      if (nextTool === 'lasso' || nextTool === 'rectMarquee' || nextTool === 'ellipseMarquee') {
+        lastShapeToolRef.current = nextTool;
+      } else if (isBrushTool(nextTool)) {
+        lastBrushToolRef.current = nextTool;
+      }
       if (nextTool === 'tapeTool') {
         setTapeEnabled(true);
       }
@@ -2400,19 +2417,31 @@ export function App() {
           break;
         }
         case 'mode:smudge': {
-          setSettings((prev) => {
-            const next = !prev.smudgeMode;
-            return {
+          const anySmudgeOn =
+            !settingsRef.current.eraserMode &&
+            (settingsRef.current.smudgeMode || settingsRef.current.oilSmudge || tool === 'smudgeLasso');
+          if (anySmudgeOn) {
+            setSettings((prev) => ({
               ...prev,
-              smudgeMode: next,
-              oilSmudge: next ? prev.oilSmudge : false,
-              eraserMode: next ? false : prev.eraserMode,
-              washMode: next ? false : prev.washMode,
-              pureNoise: next ? false : prev.pureNoise,
-              hatchingCharcoal: next ? false : prev.hatchingCharcoal,
-              mixerLasso: next ? false : prev.mixerLasso,
-            };
-          });
+              smudgeMode: false,
+              wetSmudge: false,
+              oilSmudge: false,
+              oilMix: false,
+            }));
+            if (tool === 'smudgeLasso') {
+              setTool(lastShapeToolRef.current || 'lasso');
+            }
+          } else {
+            setSettings((prev) => ({
+              ...prev,
+              smudgeMode: true,
+              eraserMode: false,
+              washMode: false,
+              pureNoise: false,
+              hatchingCharcoal: false,
+              mixerLasso: false,
+            }));
+          }
           break;
         }
         case 'mode:wetSmudge': {
@@ -11719,7 +11748,7 @@ export function App() {
       : []),
     { id: 'paint', label: 'Mix', title: 'Pigment Wetness & Opacity', icon: <Droplets className="w-4 h-4" /> },
     { id: 'presets', label: 'Look', title: 'Look & Presets', icon: <Sparkles className="w-4 h-4" /> },
-    { id: 'brush', label: 'Brush', title: 'Brush, Spacing & Angle', icon: <Sliders className="w-4 h-4" /> },
+    { id: 'brush', label: 'Tool', title: 'Active Tool, Mode & FX Settings', icon: <Sliders className="w-4 h-4" /> },
     { id: 'edge', label: 'Edge', title: 'Lasso Edge & Fill Mode', icon: <Lasso className="w-4 h-4" /> },
     { id: 'spen', label: 'Pen', title: 'Wacom & S Pen Pressure, Tilt & Palm Rejection', icon: <PenTool className="w-4 h-4" /> },
   ];
@@ -12075,9 +12104,643 @@ export function App() {
             />
           </div>
         );
-      case 'brush':
+      case 'brush': {
+        const ctx = resolveActiveToolContext(tool, settings, animationMode);
+        const turnOffActiveMode = () => {
+          setActiveBuiltIn(null);
+          setActiveSavedId(null);
+          if (ctx.id === 'eraser') {
+            setSettings((prev) => ({ ...prev, eraserMode: false }));
+          } else if (ctx.id === 'oilPro') {
+            setSettings((prev) => ({ ...prev, oilPro: false }));
+          } else if (ctx.id === 'proBrush') {
+            setSettings((prev) => ({ ...prev, proBrush: false }));
+          } else if (ctx.id === 'gouachePro') {
+            setSettings((prev) => ({ ...prev, gouachePro: false }));
+          } else if (ctx.id === 'proMode') {
+            setSettings((prev) => ({ ...prev, proMode: false }));
+          } else if (ctx.id === 'pureNoise') {
+            setSettings((prev) => ({ ...prev, pureNoise: false }));
+          } else if (ctx.id === 'hatchingCharcoal') {
+            setSettings((prev) => ({ ...prev, hatchingCharcoal: false }));
+          } else if (ctx.id === 'mixerLasso') {
+            setSettings((prev) => ({ ...prev, mixerLasso: false }));
+          } else if (ctx.id === 'smudge') {
+            setSettings((prev) => ({ ...prev, smudgeMode: false, oilSmudge: false, oilMix: false }));
+          } else if (ctx.id === 'wash') {
+            setSettings((prev) => ({ ...prev, washMode: false }));
+          }
+        };
+
+        const modeHeader = (
+          <div className="mb-2 pb-2 border-b border-[#2e2f3a] flex items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5 min-w-0">
+              <span
+                className="w-2.5 h-2.5 rounded-full shrink-0"
+                style={{ backgroundColor: ctx.accent }}
+              />
+              <span className="text-[12px] font-semibold text-[#f1f3f8] truncate">
+                {showAllToolSettings ? 'All Modes & Tools' : ctx.label}
+              </span>
+            </div>
+            <div className="flex items-center gap-1 shrink-0">
+              {!showAllToolSettings && ctx.canTurnOffMode && (
+                <button
+                  type="button"
+                  onClick={turnOffActiveMode}
+                  className="px-2 py-0.5 rounded-[5px] bg-[#2a2326] hover:bg-[#3b292e] border border-[#f87171]/35 text-[10px] font-semibold text-[#fca5a5] cursor-pointer"
+                >
+                  Off
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setShowAllToolSettings((v) => !v)}
+                aria-pressed={showAllToolSettings}
+                title={showAllToolSettings ? 'Show only active tool settings' : 'Show all modes and engines'}
+                className={`px-2 py-0.5 rounded-[5px] border text-[10px] font-semibold cursor-pointer transition-colors ${
+                  showAllToolSettings
+                    ? 'bg-[#4584f3] border-[#93c5fd]/75 text-white'
+                    : 'bg-[#262630] border-[#353746] text-[#aeb3c2] hover:text-white'
+                }`}
+              >
+                {showAllToolSettings ? 'Focused' : 'All'}
+              </button>
+            </div>
+          </div>
+        );
+
+        const commonBrushSizeAndPressure = ctx.isBrushLike ? (
+          <>
+            <SliderControl
+              label="Brush Size"
+              value={settings.brush}
+              min={1}
+              max={25}
+              suffix="%"
+              onChange={(v) => updateSetting('brush', v)}
+            />
+            <SliderControl
+              label="Size Pressure"
+              value={settings.pressureSize}
+              min={0}
+              max={100}
+              suffix="%"
+              onChange={(v) => updateSetting('pressureSize', v)}
+            />
+          </>
+        ) : null;
+
+        const commonWetDryControls = (
+          <>
+            <SliderControl
+              label="Wet to Dry"
+              value={settings.dry}
+              min={0}
+              max={100}
+              suffix="%"
+              onChange={(v) => updateSetting('dry', v)}
+            />
+            <SliderControl
+              label="Dry Texture Scale"
+              value={settings.dryScale}
+              min={25}
+              max={300}
+              step={5}
+              suffix="%"
+              onChange={(v) => updateSetting('dryScale', v)}
+            />
+          </>
+        );
+
+        const commonAngleControls = (
+          <div className="pt-1.5 mt-1 border-t border-[#2c2c34]/80">
+            <SwitchControl
+              label="Auto Stroke Angle"
+              description="Match longest axis of lasso or brush stroke"
+              checked={settings.auto}
+              onChange={(v) => updateSetting('auto', v)}
+            />
+            <AngleDial
+              angle={settings.angle}
+              auto={settings.auto}
+              onChange={(deg) => {
+                setActiveBuiltIn(null);
+                setActiveSavedId(null);
+                setSettings((prev) => ({ ...prev, angle: deg, auto: false }));
+              }}
+            />
+          </div>
+        );
+
+        if (!showAllToolSettings) {
+          return (
+            <div className="bg-[#212126] border border-[#2c2c34] rounded-[10px] p-2.5 space-y-1">
+              {modeHeader}
+
+              {ctx.id === 'oilPro' && (
+                <div className="space-y-1">
+                  <div className="grid grid-cols-2 gap-1 pb-1">
+                    {OIL_PRO_PRESETS.map((preset) => {
+                      const active = settings.oilProStyle === preset.id;
+                      return (
+                        <button
+                          key={preset.id}
+                          type="button"
+                          title={preset.hint}
+                          onClick={() => {
+                            setActiveBuiltIn(null);
+                            setActiveSavedId(null);
+                            setSettings((prev) => ({ ...prev, ...preset.patch, oilPro: true }));
+                          }}
+                          className={`px-2 py-1.5 rounded-md border text-[10.5px] font-semibold text-left truncate cursor-pointer transition-colors ${
+                            active
+                              ? 'bg-[#b45309]/45 border-[#fbbf24] text-[#fef3c7]'
+                              : 'bg-[#251d14] border-[#42301c] text-[#d6be9c] hover:text-white hover:bg-[#312518]'
+                          }`}
+                        >
+                          {preset.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                  <SliderControl label="Tip Splay & Flex" value={settings.oilProSplay} min={0} max={100} suffix="%" onChange={(v) => updateSetting('oilProSplay', v)} />
+                  <SliderControl label="Impasto Body" value={settings.oilProBody} min={0} max={100} suffix="%" onChange={(v) => updateSetting('oilProBody', v)} />
+                  <SliderControl label="Wet Color Mix" value={settings.oilProMix} min={0} max={100} suffix="%" onChange={(v) => updateSetting('oilProMix', v)} />
+                  <SliderControl label="Paint Load" value={settings.oilProLoad} min={10} max={100} suffix="%" onChange={(v) => updateSetting('oilProLoad', v)} />
+                  <SliderControl label="Bristle Color Jitter" value={settings.oilBristleColorVar} min={0} max={100} suffix="%" onChange={(v) => updateSetting('oilBristleColorVar', v)} />
+                  <SliderControl label="Stroke Color Jitter" value={settings.oilStrokeColorVar} min={0} max={100} suffix="%" onChange={(v) => updateSetting('oilStrokeColorVar', v)} />
+                  {commonBrushSizeAndPressure}
+                  {commonWetDryControls}
+                  <SliderControl label="Pressure -> Wet / Dry" value={settings.pressureDry} min={0} max={100} suffix="%" onChange={(v) => updateSetting('pressureDry', v)} />
+                  {commonAngleControls}
+                </div>
+              )}
+
+              {ctx.id === 'proBrush' && (
+                <div className="space-y-1">
+                  <div className="grid grid-cols-3 gap-1 pb-1">
+                    {PRO_BRUSH_PRESETS.map((preset) => {
+                      const active = settings.proBrushTip === preset.id;
+                      return (
+                        <button
+                          key={preset.id}
+                          type="button"
+                          title={preset.hint}
+                          onClick={() => {
+                            setActiveBuiltIn(null);
+                            setActiveSavedId(null);
+                            setSettings((prev) => ({ ...prev, ...preset.patch, proBrush: true }));
+                          }}
+                          className={`px-1.5 py-1.5 rounded-md border text-[10px] font-semibold text-center truncate cursor-pointer transition-colors ${
+                            active
+                              ? 'bg-[#0284c7]/45 border-[#7dd3fc] text-[#e0f2fe]'
+                              : 'bg-[#16222c] border-[#253b4d] text-[#9ec5de] hover:text-white hover:bg-[#1d2e3c]'
+                          }`}
+                        >
+                          {preset.shortLabel}
+                        </button>
+                      );
+                    })}
+                  </div>
+                  {settings.showTipVisualizer !== false && (
+                    <TipVisualizer settings={settings} telemetry={pointerTelemetry} />
+                  )}
+                  <SwitchControl
+                    label="Tip Visualizer"
+                    checked={settings.showTipVisualizer !== false}
+                    onChange={(v) => updateSetting('showTipVisualizer', v)}
+                  />
+                  {settings.proBrushTip !== 'thinDetail' && (
+                    <>
+                      <SliderControl label="Barrel Rotation" value={settings.proBrushTipAngle} min={0} max={360} suffix="°" onChange={(v) => updateSetting('proBrushTipAngle', v)} />
+                      <SwitchControl label="Stylus Barrel Roll" description="Live fan/flat head rotation via Apple Pencil Pro / Art Pen twist" checked={settings.proBrushBarrelRoll} onChange={(v) => updateSetting('proBrushBarrelRoll', v)} />
+                      <SwitchControl label="Tilt Azimuth Follow" description="Steer tip angle using pen tilt direction" checked={settings.proBrushTiltFollow} onChange={(v) => updateSetting('proBrushTiltFollow', v)} />
+                    </>
+                  )}
+                  {settings.proBrushTip === 'fanBarrel' && (
+                    <SliderControl label="Fan Tuft Separation" value={settings.proBrushSeparation} min={0} max={100} suffix="%" onChange={(v) => updateSetting('proBrushSeparation', v)} />
+                  )}
+                  <SliderControl label="Matte Chalk Opacity" value={settings.proBrushChalk} min={0} max={100} suffix="%" onChange={(v) => updateSetting('proBrushChalk', v)} />
+                  <SliderControl label="Paint Flow & Load" value={settings.proBrushFlow} min={10} max={100} suffix="%" onChange={(v) => updateSetting('proBrushFlow', v)} />
+                  <SliderControl label="Underlayer Mix" value={settings.proBrushMix} min={0} max={100} suffix="%" onChange={(v) => updateSetting('proBrushMix', v)} />
+                  {commonBrushSizeAndPressure}
+                  {commonWetDryControls}
+                  <SliderControl label="Pressure -> Wet / Dry" value={settings.pressureDry} min={0} max={100} suffix="%" onChange={(v) => updateSetting('pressureDry', v)} />
+                </div>
+              )}
+
+              {ctx.id === 'gouachePro' && (
+                <div className="space-y-1">
+                  <div className="grid grid-cols-2 gap-1 pb-1">
+                    {GOUACHE_PRO_PRESETS.map((preset) => {
+                      const active = settings.gouacheProStyle === preset.id;
+                      return (
+                        <button
+                          key={preset.id}
+                          type="button"
+                          title={preset.hint}
+                          onClick={() => {
+                            setActiveBuiltIn(null);
+                            setActiveSavedId(null);
+                            setSettings((prev) => ({ ...prev, ...preset.patch }));
+                          }}
+                          className={`px-2 py-1.5 rounded-md border text-[10px] font-semibold text-left truncate cursor-pointer transition-colors ${
+                            preset.id === 'heavyStroke' ? 'col-span-2 text-center' : ''
+                          } ${
+                            active
+                              ? 'bg-[#b85d3b]/40 border-[#f2b594] text-[#fff1e6]'
+                              : 'bg-[#241d1a] border-[#3d2d26] text-[#c7b3a8] hover:text-white hover:bg-[#2f2420]'
+                          }`}
+                        >
+                          {preset.id === 'heavyStroke' ? 'Heavy Stroke (Lasso & All Brushes)' : preset.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                  {settings.gouacheProStyle === 'heavyStroke' && (
+                    <div className="pt-1 pb-0.5 space-y-1 border-b border-[#3b261e]/80">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[10px] font-semibold text-[#f2b594] truncate">
+                          Lasso Alpha: {HEAVY_STROKE_ALPHAS[clamp(settings.heavyStrokeAlpha, 0, HEAVY_STROKE_ALPHAS.length - 1)]?.name ?? 'Primary'}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const max = HEAVY_STROKE_ALPHAS.length - 1;
+                            const next = 1 + Math.floor(Math.random() * max);
+                            updateSetting('heavyStrokeAlpha', next === settings.heavyStrokeAlpha ? (next % max) + 1 : next);
+                          }}
+                          className="px-1.5 py-0.5 rounded bg-[#b85d3b]/35 border border-[#f2b594]/50 text-[9px] font-semibold text-[#fff1e6] hover:bg-[#b85d3b]/55 cursor-pointer"
+                        >
+                          Random
+                        </button>
+                      </div>
+                      <SliderControl label="Alpha Randomize" value={settings.heavyStrokeAlpha} min={0} max={HEAVY_STROKE_ALPHAS.length - 1} step={1} onChange={(v) => updateSetting('heavyStrokeAlpha', Math.round(v))} />
+                    </div>
+                  )}
+                  <SliderControl label="Water / Cream Flow" value={settings.gouacheProFlow} min={0} max={100} suffix="%" onChange={(v) => updateSetting('gouacheProFlow', v)} />
+                  <SliderControl label="Underlayer Reactivation" value={settings.gouacheProReactivate} min={0} max={100} suffix="%" onChange={(v) => updateSetting('gouacheProReactivate', v)} />
+                  <SliderControl label="Matte Chalk Opacity" value={settings.gouacheProChalk} min={0} max={100} suffix="%" onChange={(v) => updateSetting('gouacheProChalk', v)} />
+                  <SliderControl label="Paper Tooth Catch" value={settings.gouacheProTooth} min={0} max={100} suffix="%" onChange={(v) => updateSetting('gouacheProTooth', v)} />
+                  <SliderControl label="Bristle Color Jitter" value={settings.oilBristleColorVar} min={0} max={100} suffix="%" onChange={(v) => updateSetting('oilBristleColorVar', v)} />
+                  <SliderControl label="Stroke Color Jitter" value={settings.oilStrokeColorVar} min={0} max={100} suffix="%" onChange={(v) => updateSetting('oilStrokeColorVar', v)} />
+                  {commonBrushSizeAndPressure}
+                  {commonWetDryControls}
+                  <SliderControl label="Pressure -> Wet / Dry" value={settings.pressureDry} min={0} max={100} suffix="%" onChange={(v) => updateSetting('pressureDry', v)} />
+                  {commonAngleControls}
+                </div>
+              )}
+
+              {ctx.id === 'proMode' && (
+                <div className="space-y-1">
+                  {commonWetDryControls}
+                  <SliderControl label="Opacity" value={settings.opacity} min={5} max={100} suffix="%" onChange={(v) => updateSetting('opacity', v)} />
+                  <SliderControl label="Dryness Edge" value={settings.edge} min={0} max={100} suffix="%" onChange={(v) => updateSetting('edge', v)} />
+                  <SwitchControl label="Organic Dryness Edge" description="Off keeps classic blocky edges; On uses organic woven-canvas edges & heel moat" checked={settings.organicDryEdge} onChange={(v) => updateSetting('organicDryEdge', v)} />
+                  <SliderControl label="Smooth Selection" value={settings.smooth} min={0} max={40} suffix="px" onChange={(v) => updateSetting('smooth', v)} />
+                  <SliderControl label="Edge Wobble" value={settings.wobble} min={0} max={20} onChange={(v) => updateSetting('wobble', v)} />
+                  <SliderControl label="Edge Jitter" value={settings.edgeJitter} min={0} max={100} suffix="%" onChange={(v) => updateSetting('edgeJitter', v)} />
+                  <SliderControl label="Edge Blur" value={settings.blur} min={0} max={100} suffix="px" onChange={(v) => updateSetting('blur', v)} />
+                  {commonAngleControls}
+                </div>
+              )}
+
+              {ctx.id === 'pureNoise' && (
+                <div className="space-y-1">
+                  <div className="flex flex-wrap gap-1 pb-1">
+                    {PURE_NOISE_PRESETS.map((np) => (
+                      <button
+                        key={np.id}
+                        type="button"
+                        onClick={() => updateSetting('pureNoisePreset', np.id)}
+                        className={`px-2 py-1 rounded-[6px] text-[10px] font-semibold cursor-pointer transition-colors border ${
+                          settings.pureNoisePreset === np.id
+                            ? 'bg-[#0d9488] border-[#5eead4]/75 text-white'
+                            : 'bg-[#262730] border-[#343644] text-[#a9acb8] hover:text-white'
+                        }`}
+                      >
+                        {np.label}
+                      </button>
+                    ))}
+                  </div>
+                  <SliderControl label="Noise / Grain Size" value={settings.pureNoiseSize} min={1} max={100} onChange={(v) => updateSetting('pureNoiseSize', v)} />
+                  <SliderControl label="Noise Spread / Distance" value={settings.pureNoiseSpread} min={0} max={100} suffix="%" onChange={(v) => updateSetting('pureNoiseSpread', v)} />
+                  <SliderControl label="Noise / Grain Density" value={settings.pureNoiseDensity} min={1} max={100} suffix="%" onChange={(v) => updateSetting('pureNoiseDensity', v)} />
+                  <div className="pt-1 pb-0.5 flex items-center justify-between gap-2 border-t border-[#292931]">
+                    <span className="text-[11px] font-medium text-[#d4d6de]">Falloff Direction</span>
+                    <div className="grid grid-cols-2 gap-1 p-0.5 rounded-md bg-[#121217] border border-[#2c2e3a]">
+                      <button type="button" onClick={() => updateSetting('pureNoiseInward', false)} className={`px-2 py-0.5 rounded text-[10px] font-semibold cursor-pointer ${!settings.pureNoiseInward ? 'bg-[#0d9488] text-white' : 'text-[#989aa6] hover:text-white'}`}>Created →</button>
+                      <button type="button" onClick={() => updateSetting('pureNoiseInward', true)} className={`px-2 py-0.5 rounded text-[10px] font-semibold cursor-pointer ${settings.pureNoiseInward ? 'bg-[#0d9488] text-white' : 'text-[#989aa6] hover:text-white'}`}>← Closed</button>
+                    </div>
+                  </div>
+                  {commonBrushSizeAndPressure}
+                  {commonWetDryControls}
+                  <SliderControl label="Opacity" value={settings.opacity} min={5} max={100} suffix="%" onChange={(v) => updateSetting('opacity', v)} />
+                </div>
+              )}
+
+              {ctx.id === 'hatchingCharcoal' && (
+                <div className="space-y-1">
+                  <SliderControl label="Hatch Line Density" value={settings.hatchDensity} min={10} max={100} suffix="%" onChange={(v) => updateSetting('hatchDensity', v)} />
+                  <SliderControl label="Stroke Spacing" value={settings.hatchSpacing} min={10} max={200} suffix="%" onChange={(v) => updateSetting('hatchSpacing', v)} />
+                  <SliderControl label="Stroke Curve" value={settings.hatchCurve} min={-100} max={100} suffix="%" centerZero onResetCenter={() => updateSetting('hatchCurve', 0)} onChange={(v) => updateSetting('hatchCurve', v)} />
+                  <SliderControl label="Hatch Line Weight" value={settings.hatchWeight} min={10} max={100} suffix="%" onChange={(v) => updateSetting('hatchWeight', v)} />
+                  <SliderControl label="Spiky End Overhang" value={settings.hatchExtend} min={0} max={100} suffix="%" onChange={(v) => updateSetting('hatchExtend', v)} />
+                  <SliderControl label="Cross-Hatch Depth" value={settings.hatchCross} min={0} max={100} suffix="%" onChange={(v) => updateSetting('hatchCross', v)} />
+                  {commonBrushSizeAndPressure}
+                  {commonWetDryControls}
+                  <SliderControl label="Opacity" value={settings.opacity} min={5} max={100} suffix="%" onChange={(v) => updateSetting('opacity', v)} />
+                  {commonAngleControls}
+                </div>
+              )}
+
+              {ctx.id === 'mixerLasso' && (
+                <div className="space-y-1">
+                  <SliderControl label="Noise Spread / Reach" value={settings.mixerSpread} min={0} max={100} suffix="%" onChange={(v) => updateSetting('mixerSpread', v)} />
+                  <SliderControl label="Dab / Grain Size" value={settings.mixerSize} min={1} max={100} onChange={(v) => updateSetting('mixerSize', v)} />
+                  <SliderControl label="Directional Pull" value={settings.mixerBalance} min={0} max={100} suffix="%" onChange={(v) => updateSetting('mixerBalance', v)} />
+                  <div className="pt-1 pb-0.5 flex items-center justify-between gap-2 border-t border-[#292931]">
+                    <span className="text-[11px] font-medium text-[#d4d6de]">Pull Direction</span>
+                    <div className="grid grid-cols-2 gap-1 p-0.5 rounded-md bg-[#121217] border border-[#2c2e3a]">
+                      <button type="button" onClick={() => updateSetting('mixerInvert', false)} className={`px-2 py-0.5 rounded text-[10px] font-semibold cursor-pointer ${!settings.mixerInvert ? 'bg-[#a855f7] text-white' : 'text-[#989aa6] hover:text-white'}`}>Created →</button>
+                      <button type="button" onClick={() => updateSetting('mixerInvert', true)} className={`px-2 py-0.5 rounded text-[10px] font-semibold cursor-pointer ${settings.mixerInvert ? 'bg-[#a855f7] text-white' : 'text-[#989aa6] hover:text-white'}`}>← Closed</button>
+                    </div>
+                  </div>
+                  {commonBrushSizeAndPressure}
+                  {commonWetDryControls}
+                </div>
+              )}
+
+              {ctx.id === 'smudge' && (
+                <div className="space-y-1">
+                  <div className="grid grid-cols-4 gap-1 pb-1">
+                    {([
+                      { label: 'Classic', active: !settings.wetSmudge && !settings.oilSmudge, onClick: () => setSettings((p) => ({ ...p, smudgeMode: true, wetSmudge: false, oilSmudge: false, oilMix: false })) },
+                      { label: 'Wet', active: settings.wetSmudge && !settings.oilSmudge, onClick: () => setSettings((p) => ({ ...p, smudgeMode: true, wetSmudge: true, oilSmudge: false, oilMix: false })) },
+                      { label: 'Oil', active: settings.oilSmudge && !settings.oilMix, onClick: () => setSettings((p) => ({ ...p, smudgeMode: true, wetSmudge: false, oilSmudge: true, oilMix: false })) },
+                      { label: 'Mix', active: settings.oilSmudge && settings.oilMix, onClick: () => setSettings((p) => ({ ...p, smudgeMode: true, wetSmudge: false, oilSmudge: true, oilMix: true })) },
+                    ]).map((opt) => (
+                      <button
+                        key={opt.label}
+                        type="button"
+                        onClick={opt.onClick}
+                        className={`h-[26px] rounded-md border text-[10px] font-semibold cursor-pointer ${
+                          opt.active
+                            ? 'bg-[#c9812e] border-[#fde68a]/80 text-white'
+                            : 'bg-[#1a1a20] border-[#303240] text-[#b4b8c6] hover:text-white'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                  <SwitchControl label="Dilution" description="Off: drag & mix two colors richly without thinning; On: pale watery fade" checked={settings.smudgeDilution} onChange={(v) => updateSetting('smudgeDilution', v)} />
+                  <SliderControl label="Paint Pickup" value={settings.smudgePickup} min={5} max={100} suffix="%" onChange={(v) => updateSetting('smudgePickup', v)} />
+                  <SliderControl label="Mixing Strength" value={settings.smudgeMix} min={0} max={100} suffix="%" onChange={(v) => updateSetting('smudgeMix', v)} />
+                  <SliderControl label="Blend Radius" value={settings.smudgeRadius} min={5} max={100} suffix="%" onChange={(v) => updateSetting('smudgeRadius', v)} />
+                  <SliderControl label="Carry Distance" value={settings.smudgeCarry} min={5} max={100} suffix="%" onChange={(v) => updateSetting('smudgeCarry', v)} />
+                  {settings.oilSmudge && (
+                    <>
+                      <div className="pt-1 pb-0.5">
+                        <div className="text-[10px] font-semibold uppercase tracking-[0.06em] text-[#fbbf24] mb-1">Oil Bristle Profile</div>
+                        <div className="grid grid-cols-2 gap-1">
+                          {OIL_BRISTLE_PRESETS.map((preset) => (
+                            <button
+                              key={preset.id}
+                              type="button"
+                              onClick={() => setSettings((prev) => ({ ...prev, ...preset.patch }))}
+                              className={`px-2 py-1 rounded-md border text-[10px] font-semibold text-left truncate cursor-pointer ${
+                                settings.oilBristleStyle === preset.id
+                                  ? 'bg-[#b45309]/45 border-[#fbbf24] text-white'
+                                  : 'bg-[#212128] border-[#30303a] text-[#b4b7c2] hover:text-white'
+                              }`}
+                            >
+                              {preset.label}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                      <SliderControl label="Bristle Color Jitter" value={settings.oilBristleColorVar} min={0} max={100} suffix="%" onChange={(v) => updateSetting('oilBristleColorVar', v)} />
+                      <SliderControl label="Stroke Color Jitter" value={settings.oilStrokeColorVar} min={0} max={100} suffix="%" onChange={(v) => updateSetting('oilStrokeColorVar', v)} />
+                    </>
+                  )}
+                  {commonBrushSizeAndPressure}
+                  {commonWetDryControls}
+                  <SliderControl label="Pressure -> Wet / Dry" value={settings.pressureDry} min={0} max={100} suffix="%" onChange={(v) => updateSetting('pressureDry', v)} />
+                </div>
+              )}
+
+              {ctx.id === 'watercolorBrush' && (
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between gap-2 pb-1">
+                    <span className="text-[10.5px] font-semibold text-[#93c5fd]">Paper Surface</span>
+                    <button
+                      type="button"
+                      onClick={() => setWetPaper((v) => !v)}
+                      aria-pressed={wetPaper}
+                      className={`px-2.5 py-1 rounded-md text-[10px] font-semibold cursor-pointer border ${
+                        wetPaper
+                          ? 'bg-[#0284c7] border-[#7dd3fc]/80 text-white'
+                          : 'bg-[#23232c] border-[#343644] text-[#b8bac4] hover:text-white'
+                      }`}
+                    >
+                      {wetPaper ? 'Wet Paper' : 'Dry Paper'}
+                    </button>
+                  </div>
+                  <SliderControl label="Water Flow" value={settings.wcDilution} min={5} max={100} suffix="%" onChange={(v) => updateSetting('wcDilution', v)} />
+                  <SliderControl label="Pigment Load" value={settings.wcPigment} min={10} max={100} suffix="%" onChange={(v) => updateSetting('wcPigment', v)} />
+                  <SliderControl label="Mineral Granulation" value={settings.wcGranulation} min={0} max={100} suffix="%" onChange={(v) => updateSetting('wcGranulation', v)} />
+                  <SliderControl label="Wet Bloom Spread" value={settings.wcBloom} min={0} max={100} suffix="%" onChange={(v) => updateSetting('wcBloom', v)} />
+                  <SliderControl label="Backrun Edge Rim" value={settings.wcEdgeDark} min={0} max={100} suffix="%" onChange={(v) => updateSetting('wcEdgeDark', v)} />
+                  {commonBrushSizeAndPressure}
+                  {commonWetDryControls}
+                  <SliderControl label="Pressure -> Wet / Dry" value={settings.pressureDry} min={0} max={100} suffix="%" onChange={(v) => updateSetting('pressureDry', v)} />
+                </div>
+              )}
+
+              {ctx.id === 'wash' && (
+                <div className="space-y-1">
+                  <SliderControl label="Water Dilution" value={settings.washDilution} min={0} max={100} suffix="%" onChange={(v) => updateSetting('washDilution', v)} />
+                  <SliderControl label="Pigment Concentration" value={settings.washConcentration} min={5} max={100} suffix="%" onChange={(v) => updateSetting('washConcentration', v)} />
+                  <SliderControl label="Edge Pooling" value={settings.washPooling} min={0} max={100} suffix="%" onChange={(v) => updateSetting('washPooling', v)} />
+                  <SliderControl label="Paper Absorption" value={settings.washAbsorption} min={0} max={100} suffix="%" onChange={(v) => updateSetting('washAbsorption', v)} />
+                  {commonBrushSizeAndPressure}
+                  {commonWetDryControls}
+                  <SliderControl label="Pressure -> Wet / Dry" value={settings.pressureDry} min={0} max={100} suffix="%" onChange={(v) => updateSetting('pressureDry', v)} />
+                </div>
+              )}
+
+              {ctx.id === 'fanBrush' && (
+                <div className="space-y-1">
+                  <SliderControl label="Fan Spread" value={settings.fanSpread} min={5} max={100} suffix="%" onChange={(v) => updateSetting('fanSpread', v)} />
+                  <SliderControl label="Bristle Separation" value={settings.fanSeparation} min={5} max={100} suffix="%" onChange={(v) => updateSetting('fanSeparation', v)} />
+                  <SliderControl label="Bristle Stiffness" value={settings.fanStiffness} min={5} max={100} suffix="%" onChange={(v) => updateSetting('fanStiffness', v)} />
+                  <SliderControl label="Paint Load" value={settings.fanLoad} min={5} max={100} suffix="%" onChange={(v) => updateSetting('fanLoad', v)} />
+                  <SwitchControl label="Barrel Rotation (Pen Twist)" description="Rotate fan tip 360° live using stylus barrel roll" checked={settings.fanBarrelRotation} onChange={(v) => updateSetting('fanBarrelRotation', v)} />
+                  <SwitchControl label="Tilt Azimuth Rotation" description="Steer fan tip direction via stylus X/Y tilt" checked={settings.fanTiltRotation} onChange={(v) => updateSetting('fanTiltRotation', v)} />
+                  <SliderControl label="Fan Tip Angle" value={settings.fanTipAngle} min={-180} max={180} step={5} suffix="°" centerZero onResetCenter={() => updateSetting('fanTipAngle', 0)} onChange={(v) => updateSetting('fanTipAngle', v)} />
+                  <SliderControl label="Bristle Color Jitter" value={settings.oilBristleColorVar} min={0} max={100} suffix="%" onChange={(v) => updateSetting('oilBristleColorVar', v)} />
+                  <SliderControl label="Stroke Color Jitter" value={settings.oilStrokeColorVar} min={0} max={100} suffix="%" onChange={(v) => updateSetting('oilStrokeColorVar', v)} />
+                  {commonBrushSizeAndPressure}
+                  {commonWetDryControls}
+                  <SliderControl label="Pressure -> Wet / Dry" value={settings.pressureDry} min={0} max={100} suffix="%" onChange={(v) => updateSetting('pressureDry', v)} />
+                </div>
+              )}
+
+              {ctx.id === 'oilBrush' && (
+                <div className="space-y-1">
+                  <div className="grid grid-cols-2 gap-1 pb-1">
+                    {OIL_BRISTLE_PRESETS.map((preset) => {
+                      const active = settings.oilBristleStyle === preset.id;
+                      return (
+                        <button
+                          key={preset.id}
+                          type="button"
+                          title={preset.hint}
+                          onClick={() => {
+                            setActiveBuiltIn(null);
+                            setActiveSavedId(null);
+                            setSettings((prev) => ({ ...prev, ...preset.patch }));
+                          }}
+                          className={`px-2 py-1.5 rounded-md border text-[10px] font-semibold text-left truncate cursor-pointer transition-colors ${
+                            active
+                              ? 'bg-[#1f6feb]/30 border-[#60a5fa] text-white'
+                              : 'bg-[#212128] border-[#30303a] text-[#b4b7c2] hover:text-white hover:bg-[#2a2a33]'
+                          }`}
+                        >
+                          {preset.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                  <SwitchControl label="Oil Wet Look (Per Stroke)" checked={settings.oilWetLook} onChange={(v) => updateSetting('oilWetLook', v)} />
+                  {settings.oilWetLook && !settings.canvasWetLook && (
+                    <>
+                      <SliderControl label="Wet Light Direction" value={settings.wetLightAngle} min={-180} max={180} step={5} suffix="°" onChange={(v) => updateSetting('wetLightAngle', v)} />
+                      <SliderControl label="Oil Highlight Intensity" value={settings.wetLightIntensity} min={0} max={200} step={5} suffix="%" onChange={(v) => updateSetting('wetLightIntensity', v)} />
+                    </>
+                  )}
+                  <SliderControl label="Bristle Color Jitter" value={settings.oilBristleColorVar} min={0} max={100} suffix="%" onChange={(v) => updateSetting('oilBristleColorVar', v)} />
+                  <SliderControl label="Stroke Color Jitter" value={settings.oilStrokeColorVar} min={0} max={100} suffix="%" onChange={(v) => updateSetting('oilStrokeColorVar', v)} />
+                  {commonBrushSizeAndPressure}
+                  {commonWetDryControls}
+                  <SliderControl label="Dryness Edge" value={settings.edge} min={0} max={100} suffix="%" onChange={(v) => updateSetting('edge', v)} />
+                  <SliderControl label="Pressure -> Wet / Dry" value={settings.pressureDry} min={0} max={100} suffix="%" onChange={(v) => updateSetting('pressureDry', v)} />
+                  {commonAngleControls}
+                </div>
+              )}
+
+              {ctx.id === 'brushTool' && (
+                <div className="space-y-1">
+                  <SwitchControl label="Gouache Brush Mode" description="Apply wet-to-dry bristle texture to brush strokes" checked={settings.brushMode} onChange={(v) => updateSetting('brushMode', v)} />
+                  <SwitchControl label="Accumulate Real" description="Paint starts opaque & thins to paper-tooth scumble as you drag" checked={settings.accumulateReal} onChange={(v) => updateSetting('accumulateReal', v)} />
+                  {commonBrushSizeAndPressure}
+                  <SliderControl label="Opacity" value={settings.opacity} min={5} max={100} suffix="%" onChange={(v) => updateSetting('opacity', v)} />
+                  {commonWetDryControls}
+                  <SliderControl label="Dryness Edge" value={settings.edge} min={0} max={100} suffix="%" onChange={(v) => updateSetting('edge', v)} />
+                  <SliderControl label="Stroke Spacing" value={settings.spacing} min={10} max={200} suffix="%" onChange={(v) => updateSetting('spacing', v)} />
+                  <SliderControl label="Stroke Curve" value={settings.curve} min={0} max={100} suffix="%" onChange={(v) => updateSetting('curve', v)} />
+                  <SliderControl label="Pressure -> Wet / Dry" value={settings.pressureDry} min={0} max={100} suffix="%" onChange={(v) => updateSetting('pressureDry', v)} />
+                  <SliderControl label="Bristle Color Jitter" value={settings.oilBristleColorVar} min={0} max={100} suffix="%" onChange={(v) => updateSetting('oilBristleColorVar', v)} />
+                  <SliderControl label="Stroke Color Jitter" value={settings.oilStrokeColorVar} min={0} max={100} suffix="%" onChange={(v) => updateSetting('oilStrokeColorVar', v)} />
+                  {commonAngleControls}
+                </div>
+              )}
+
+              {(ctx.id === 'lasso' || ctx.id === 'rectMarquee' || ctx.id === 'ellipseMarquee') && (
+                <div className="space-y-1">
+                  <SwitchControl label="Instant Fill on Release" checked={settings.instant} onChange={(v) => updateSetting('instant', v)} />
+                  <SwitchControl label="New Layer per Fill" checked={settings.newLayer} onChange={(v) => updateSetting('newLayer', v)} />
+                  <SliderControl label="Opacity" value={settings.opacity} min={5} max={100} suffix="%" onChange={(v) => updateSetting('opacity', v)} />
+                  {commonWetDryControls}
+                  <SliderControl label="Dryness Edge" value={settings.edge} min={0} max={100} suffix="%" onChange={(v) => updateSetting('edge', v)} />
+                  <SwitchControl label="Organic Dryness Edge" checked={settings.organicDryEdge} onChange={(v) => updateSetting('organicDryEdge', v)} />
+                  <SliderControl label="Smooth Selection" value={settings.smooth} min={0} max={40} suffix="px" onChange={(v) => updateSetting('smooth', v)} />
+                  <SliderControl label="Edge Wobble" value={settings.wobble} min={0} max={20} onChange={(v) => updateSetting('wobble', v)} />
+                  <SliderControl label="Edge Jitter" value={settings.edgeJitter} min={0} max={100} suffix="%" onChange={(v) => updateSetting('edgeJitter', v)} />
+                  <SliderControl label="Edge Fade (Pressure)" value={settings.lassoEdgeFade} min={0} max={100} suffix="%" onChange={(v) => updateSetting('lassoEdgeFade', v)} />
+                  <SliderControl label="Edge Blur" value={settings.blur} min={0} max={100} suffix="px" onChange={(v) => updateSetting('blur', v)} />
+                  {commonAngleControls}
+                </div>
+              )}
+
+              {ctx.id === 'eraser' && (
+                <div className="space-y-1">
+                  {commonBrushSizeAndPressure}
+                  <SliderControl label="Opacity" value={settings.opacity} min={5} max={100} suffix="%" onChange={(v) => updateSetting('opacity', v)} />
+                  {commonWetDryControls}
+                  <SliderControl label="Dryness Edge" value={settings.edge} min={0} max={100} suffix="%" onChange={(v) => updateSetting('edge', v)} />
+                  <SliderControl label="Edge Blur" value={settings.blur} min={0} max={100} suffix="px" onChange={(v) => updateSetting('blur', v)} />
+                  {ctx.isShapeLike && (
+                    <>
+                      <SliderControl label="Smooth Selection" value={settings.smooth} min={0} max={40} suffix="px" onChange={(v) => updateSetting('smooth', v)} />
+                      <SliderControl label="Edge Wobble" value={settings.wobble} min={0} max={20} onChange={(v) => updateSetting('wobble', v)} />
+                      <SliderControl label="Edge Jitter" value={settings.edgeJitter} min={0} max={100} suffix="%" onChange={(v) => updateSetting('edgeJitter', v)} />
+                    </>
+                  )}
+                  <SliderControl label="Pressure -> Wet / Dry" value={settings.pressureDry} min={0} max={100} suffix="%" onChange={(v) => updateSetting('pressureDry', v)} />
+                </div>
+              )}
+
+              {ctx.id === 'penTool' && (
+                <div className="space-y-1.5">
+                  <SliderControl label="Path Width" value={settings.brush} min={1} max={120} suffix="px" onChange={(v) => updateSetting('brush', v)} />
+                  <SliderControl label="Opacity" value={settings.opacity} min={5} max={100} suffix="%" onChange={(v) => updateSetting('opacity', v)} />
+                  {commonWetDryControls}
+                  <SliderControl label="Dryness Edge" value={settings.edge} min={0} max={100} suffix="%" onChange={(v) => updateSetting('edge', v)} />
+                  <div className="flex gap-1.5 pt-1">
+                    <button type="button" disabled={penPath.anchors.length < 2} onClick={() => handleStrokePenPath()} className="flex-1 h-[30px] rounded-md bg-[#4584f3] disabled:opacity-35 text-white text-[11px] font-semibold cursor-pointer">Stroke Path</button>
+                    {penPath.anchors.length > 0 && (
+                      <button type="button" onClick={handleClearPenPath} className="px-3 h-[30px] rounded-md bg-[#2a1d1f] border border-[#f87171]/40 text-[#fda4af] text-[11px] font-semibold cursor-pointer">Clear</button>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {ctx.id === 'tapeTool' && (
+                <div className="space-y-1.5">
+                  <SliderControl label="Tape Width" value={tapeWidth} min={12} max={180} suffix="px" onChange={setTapeWidth} />
+                  <div className="grid grid-cols-3 gap-1">
+                    {(['strip', 'curved', 'outside'] as MaskingTapeMode[]).map((m) => (
+                      <button key={m} type="button" onClick={() => setTapeMode(m)} className={`h-[28px] rounded-md border text-[10.5px] font-semibold capitalize cursor-pointer ${tapeMode === m ? 'bg-[#2563eb] border-[#93c5fd] text-white' : 'bg-[#1a1a22] border-[#303240] text-[#b8bcc9]'}`}>{m}</button>
+                    ))}
+                  </div>
+                  <div className="grid grid-cols-2 gap-1">
+                    <button type="button" onClick={() => setTapeSubAction('draw')} className={`h-[28px] rounded-md border text-[10.5px] font-semibold cursor-pointer ${tapeSubAction === 'draw' ? 'bg-[#4584f3] border-[#93c5fd] text-white' : 'bg-[#1a1a22] border-[#303240] text-[#b8bcc9]'}`}>Draw Tape</button>
+                    <button type="button" onClick={() => setTapeSubAction('peelOne')} className={`h-[28px] rounded-md border text-[10.5px] font-semibold cursor-pointer ${tapeSubAction === 'peelOne' ? 'bg-[#b45309] border-[#fbbf24] text-white' : 'bg-[#1a1a22] border-[#303240] text-[#b8bcc9]'}`}>Peel One</button>
+                  </div>
+                  {tapeStrips.length > 0 && (
+                    <div className="flex gap-1.5 pt-1">
+                      <button type="button" onClick={handleToggleTape} className={`flex-1 h-[28px] rounded-md border text-[10.5px] font-semibold cursor-pointer ${tapeEnabled ? 'bg-[#1d4ed8] border-[#60a5fa] text-white' : 'bg-[#1a1a22] border-[#303240] text-[#93c5fd]'}`}>{tapeEnabled ? 'Mask On' : 'Peeled'}</button>
+                      <button type="button" onClick={handleClearTape} className="px-3 h-[28px] rounded-md bg-[#2a1d1f] border border-[#f87171]/40 text-[#fda4af] text-[10.5px] font-semibold cursor-pointer">Clear All</button>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {ctx.id === 'puppetTool' && (
+                <div className="space-y-1">
+                  <SwitchControl label="Envelope Mode" checked={puppetEnvelopeMode} onChange={() => setPuppetEnvelopeMode((v) => !v)} />
+                  <SwitchControl label="Reference Ghost" checked={puppetRefGhost} onChange={() => setPuppetRefGhost((v) => !v)} />
+                </div>
+              )}
+
+              {ctx.id === 'eyedropper' && (
+                <div className="space-y-1">
+                  <SwitchControl label="Touch Color Pick" checked={settings.touchColorPick} onChange={(v) => updateSetting('touchColorPick', v)} />
+                  <SliderControl label="Hold Pick Delay" value={settings.colorPickDelayMs} min={350} max={1800} step={50} suffix="ms" onChange={(v) => updateSetting('colorPickDelayMs', v)} />
+                </div>
+              )}
+
+              {ctx.id === 'rig' && renderRigInspector()}
+            </div>
+          );
+        }
+
         return (
           <div className="bg-[#212126] border border-[#2c2c34] rounded-[10px] p-2.5">
+            {modeHeader}
             <SwitchControl
               label="Oil Wet Look"
               description={
@@ -13065,6 +13728,7 @@ export function App() {
             />
           </div>
         );
+      }
       case 'edge':
         return (
           <div className="bg-[#212126] border border-[#2c2c34] rounded-[10px] p-2.5">
@@ -13475,14 +14139,16 @@ export function App() {
       )}
       {desktopSideTab && (
         <div
-          className={`${isPsCanvasMinimized ? 'flex-1 min-w-0' : 'w-[276px] lg:w-[296px]'} h-full flex flex-col min-h-0 bg-[#19191e] ${
+          className={`${isPsCanvasMinimized ? 'flex-1 min-w-0' : 'w-[298px] lg:w-[318px]'} h-full flex flex-col min-h-0 bg-[#19191e] ${
             swapSides ? 'border-l' : 'border-r'
           } border-[#292931]`}
         >
           <div className="px-3 py-2 border-b border-[#292931] flex items-center justify-between gap-2 shrink-0">
             <div className="flex items-center gap-2 min-w-0">
               <span className="text-[12px] font-semibold text-[#eceef2] truncate">
-                {activeDesktopMeta?.title}
+                {desktopSideTab === 'brush'
+                  ? resolveActiveToolContext(tool, settings, animationMode).label
+                  : activeDesktopMeta?.title}
               </span>
               {lastAutoDeg !== null && desktopSideTab === 'brush' && (
                 <span className="px-1.5 py-0.5 rounded bg-[#2a2a33] text-[10px] font-mono tabular-nums text-[#989aa6]">
@@ -13509,9 +14175,12 @@ export function App() {
               </button>
             </div>
           </div>
-          <div className="flex-1 min-h-0 overflow-y-auto studio-scroll p-2.5">
+          <StylusScrollArea
+            contentClassName="p-2.5"
+            railAriaLabel="Scroll desktop settings panel"
+          >
             {renderTabBody(desktopSideTab)}
-          </div>
+          </StylusScrollArea>
         </div>
       )}
 
@@ -13584,13 +14253,15 @@ export function App() {
         )}
         {landscapeSideTab && (
           <div
-            className={`${isPsCanvasMinimized ? 'flex-1 min-w-0' : isPhoneUi ? 'w-[224px]' : 'w-[258px]'} h-full flex flex-col min-h-0 bg-[#19191e] ${
+            className={`${isPsCanvasMinimized ? 'flex-1 min-w-0' : isPhoneUi ? 'w-[248px]' : 'w-[280px]'} h-full flex flex-col min-h-0 bg-[#19191e] ${
               swapSides ? 'border-l' : 'border-r'
             } border-[#292931]`}
           >
             <div className="px-2.5 py-1.5 border-b border-[#292931] flex items-center justify-between gap-2 shrink-0">
               <span className="text-[11px] font-semibold text-[#eceef2] truncate">
-                {activeLandscapeMeta?.title}
+                {landscapeSideTab === 'brush'
+                  ? resolveActiveToolContext(tool, settings, animationMode).label
+                  : activeLandscapeMeta?.title}
               </span>
               <div className="flex items-center gap-1 shrink-0">
                 <button
@@ -13611,9 +14282,12 @@ export function App() {
                 </button>
               </div>
             </div>
-            <div className="flex-1 min-h-0 overflow-y-auto studio-scroll p-2">
+            <StylusScrollArea
+              contentClassName="p-2"
+              railAriaLabel="Scroll side settings panel"
+            >
               {renderTabBody(landscapeSideTab)}
-            </div>
+            </StylusScrollArea>
           </div>
         )}
 
@@ -13922,9 +14596,39 @@ export function App() {
                 <span className="hidden xl:inline text-[8.5px] font-bold uppercase tracking-[0.06em] text-[#7c8498] px-1">
                   Paint
                 </span>
+                {(() => {
+                  const shapeNow = isShapeTool(tool);
+                  const brushNow = isBrushTool(tool);
+                  const nextId: ToolId = shapeNow
+                    ? lastBrushToolRef.current
+                    : brushNow
+                    ? lastShapeToolRef.current
+                    : lastShapeToolRef.current;
+                  const displayId: ToolId = shapeNow || brushNow ? tool : lastShapeToolRef.current;
+                  const displayMeta = toolItems.find((i) => i.id === displayId);
+                  const nextMeta = toolItems.find((i) => i.id === nextId);
+                  const displayLabel = displayMeta?.label ?? (brushNow ? 'Brush' : 'Lasso');
+                  const nextLabel = nextMeta?.label ?? (shapeNow ? 'Brush' : 'Lasso');
+                  return (
+                    <button
+                      type="button"
+                      onClick={() => selectTool(nextId)}
+                      title={`${displayLabel} — click to switch to ${nextLabel}`}
+                      aria-label={`${displayLabel} — click to switch to ${nextLabel}`}
+                      className={`${isPhoneUi ? 'h-[24px] px-1.5 rounded-md text-[10px]' : 'h-[26px] px-1.5 rounded-md text-[10px]'} flex items-center gap-1 font-semibold whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
+                        shapeNow || brushNow
+                          ? 'bg-[#4584f3] text-white'
+                          : 'bg-[#23232b] text-[#b8bac4] hover:text-white'
+                      }`}
+                    >
+                      {displayMeta?.icon}
+                      <span className="hidden lg:inline">{displayLabel}</span>
+                    </button>
+                  );
+                })()}
                 {toolItems
                   .filter((i) =>
-                    ['lasso', 'rectMarquee', 'ellipseMarquee', 'brushTool', 'oilBrush', 'fanBrush', 'washBrush', 'watercolorBrush'].includes(i.id)
+                    ['rectMarquee', 'ellipseMarquee', 'oilBrush', 'fanBrush', 'washBrush', 'watercolorBrush'].includes(i.id)
                   )
                   .map((item) => {
                     const active = tool === item.id;
@@ -13932,8 +14636,18 @@ export function App() {
                       <button
                         key={item.id}
                         type="button"
-                        onClick={() => selectTool(item.id)}
-                        title={`${item.label} (${item.shortcut})`}
+                        onClick={() => {
+                          if (active) {
+                            selectTool(item.id === 'rectMarquee' || item.id === 'ellipseMarquee' ? 'lasso' : 'brushTool');
+                          } else {
+                            selectTool(item.id);
+                          }
+                        }}
+                        title={
+                          active
+                            ? `${item.label} (click again for ${item.id === 'rectMarquee' || item.id === 'ellipseMarquee' ? 'Lasso' : 'Brush'})`
+                            : `${item.label} (${item.shortcut})`
+                        }
                         aria-label={item.label}
                         className={`${isPhoneUi ? 'h-[24px] px-1.5 rounded-md text-[10px]' : 'h-[26px] px-1.5 rounded-md text-[10px]'} flex items-center gap-1 font-medium whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
                           active ? 'bg-[#4584f3] text-white' : 'bg-[#23232b] text-[#b8bac4] hover:text-white'
@@ -14110,31 +14824,49 @@ export function App() {
                   <Blend className="w-3 h-3" />
                   <span className="hidden xl:inline">Lasso</span>
                 </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    const next = !settings.smudgeMode;
-                    setSettings((prev) => ({
-                      ...prev,
-                      smudgeMode: next,
-                      oilSmudge: next ? prev.oilSmudge : false,
-                      eraserMode: next ? false : prev.eraserMode,
-                      washMode: next ? false : prev.washMode,
-                      pureNoise: next ? false : prev.pureNoise,
-                      hatchingCharcoal: next ? false : prev.hatchingCharcoal,
-                      mixerLasso: next ? false : prev.mixerLasso,
-                    }));
-                  }}
-                  aria-pressed={settings.smudgeMode}
-                  title={`Smudge Blend (${formatShortcutLabel(shortcuts['mode:smudge'])})`}
-                  className={`h-[26px] px-1.5 rounded-md flex items-center gap-1 text-[10px] font-semibold whitespace-nowrap shrink-0 cursor-pointer border ${
-                    settings.smudgeMode
-                      ? 'bg-[#c9812e] border-[#e6b673]/60 text-white'
-                      : 'bg-[#23232b] border-[#31313d] text-[#b8bac4]'
-                  }`}
-                >
-                  <span>{settings.smudgeMode ? 'Smudge: On' : 'Smudge'}</span>
-                </button>
+                {(() => {
+                  const anySmudgeActive =
+                    !settings.eraserMode &&
+                    (settings.smudgeMode || settings.oilSmudge || tool === 'smudgeLasso');
+                  return (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (anySmudgeActive) {
+                          setSettings((prev) => ({
+                            ...prev,
+                            smudgeMode: false,
+                            wetSmudge: false,
+                            oilSmudge: false,
+                            oilMix: false,
+                          }));
+                          if (tool === 'smudgeLasso') {
+                            setTool(lastShapeToolRef.current || 'lasso');
+                          }
+                        } else {
+                          setSettings((prev) => ({
+                            ...prev,
+                            smudgeMode: true,
+                            eraserMode: false,
+                            washMode: false,
+                            pureNoise: false,
+                            hatchingCharcoal: false,
+                            mixerLasso: false,
+                          }));
+                        }
+                      }}
+                      aria-pressed={anySmudgeActive}
+                      title={`Smudge Blend — click again to turn off all smudge modes (${formatShortcutLabel(shortcuts['mode:smudge'])})`}
+                      className={`h-[26px] px-1.5 rounded-md flex items-center gap-1 text-[10px] font-semibold whitespace-nowrap shrink-0 cursor-pointer border ${
+                        anySmudgeActive
+                          ? 'bg-[#c9812e] border-[#e6b673]/60 text-white'
+                          : 'bg-[#23232b] border-[#31313d] text-[#b8bac4]'
+                      }`}
+                    >
+                      <span>{anySmudgeActive ? 'Smudge: On' : 'Smudge'}</span>
+                    </button>
+                  );
+                })()}
                 <button
                   type="button"
                   onClick={() => {
@@ -15008,9 +15740,41 @@ export function App() {
                   <span className="hidden xl:inline text-[9px] font-bold uppercase tracking-[0.06em] text-[#7c8498] px-1">
                     Paint Tools
                   </span>
+                  {(() => {
+                    const shapeNow = isShapeTool(tool);
+                    const brushNow = isBrushTool(tool);
+                    const nextId: ToolId = shapeNow
+                      ? lastBrushToolRef.current
+                      : brushNow
+                      ? lastShapeToolRef.current
+                      : lastShapeToolRef.current;
+                    const displayId: ToolId = shapeNow || brushNow ? tool : lastShapeToolRef.current;
+                    const displayMeta = toolItems.find((i) => i.id === displayId);
+                    const nextMeta = toolItems.find((i) => i.id === nextId);
+                    const displayLabel = displayMeta?.label ?? (brushNow ? 'Brush' : 'Lasso');
+                    const nextLabel = nextMeta?.label ?? (shapeNow ? 'Brush' : 'Lasso');
+                    return (
+                      <button
+                        type="button"
+                        onClick={() => selectTool(nextId)}
+                        title={`${displayLabel} — click to switch to ${nextLabel}`}
+                        aria-label={`${displayLabel} — click to switch to ${nextLabel}`}
+                        className={`${compactBarBtnClass} flex items-center font-semibold whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
+                          shapeNow || brushNow
+                            ? 'bg-[#4584f3] text-white shadow-[0_2px_10px_rgba(69,132,243,0.45)]'
+                            : 'bg-[#23232b] text-[#b8bac4] hover:text-white hover:bg-[#2c2c36]'
+                        }`}
+                      >
+                        {displayMeta?.icon}
+                        <span className={isPhotoshopHost ? 'inline' : 'hidden xs:inline sm:inline'}>
+                          {displayLabel}
+                        </span>
+                      </button>
+                    );
+                  })()}
                   {toolItems
                     .filter((i) =>
-                      ['lasso', 'rectMarquee', 'ellipseMarquee', 'brushTool', 'oilBrush', 'fanBrush', 'washBrush', 'watercolorBrush'].includes(i.id)
+                      ['rectMarquee', 'ellipseMarquee', 'oilBrush', 'fanBrush', 'washBrush', 'watercolorBrush'].includes(i.id)
                     )
                     .map((item) => {
                       const active = tool === item.id;
@@ -15018,8 +15782,18 @@ export function App() {
                         <button
                           key={item.id}
                           type="button"
-                          onClick={() => selectTool(item.id)}
-                          title={`${item.label} (${item.shortcut})`}
+                          onClick={() => {
+                            if (active) {
+                              selectTool(item.id === 'rectMarquee' || item.id === 'ellipseMarquee' ? 'lasso' : 'brushTool');
+                            } else {
+                              selectTool(item.id);
+                            }
+                          }}
+                          title={
+                            active
+                              ? `${item.label} (tap again for ${item.id === 'rectMarquee' || item.id === 'ellipseMarquee' ? 'Lasso' : 'Brush'})`
+                              : `${item.label} (${item.shortcut})`
+                          }
                           aria-label={item.label}
                           className={`${compactBarBtnClass} flex items-center font-medium whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
                             active
@@ -15237,37 +16011,55 @@ export function App() {
                     <Blend className={isPhotoshopHost ? 'w-3 h-3' : 'w-3.5 h-3.5'} />
                     <span className="whitespace-nowrap">Lasso</span>
                   </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const next = !settings.smudgeMode;
-                      setSettings((prev) => ({
-                        ...prev,
-                        smudgeMode: next,
-                        oilSmudge: next ? prev.oilSmudge : false,
-                        eraserMode: next ? false : prev.eraserMode,
-                        washMode: next ? false : prev.washMode,
-                        pureNoise: next ? false : prev.pureNoise,
-                        hatchingCharcoal: next ? false : prev.hatchingCharcoal,
-                        mixerLasso: next ? false : prev.mixerLasso,
-                      }));
-                    }}
-                    aria-pressed={settings.smudgeMode}
-                    title={`Toggle Smudge Blend Mode on any draw tool (${formatShortcutLabel(shortcuts['mode:smudge'])})`}
-                    className={`${
-                      isPhotoshopHost
-                        ? 'h-[24px] px-1.5 rounded-md text-[10px] gap-1'
-                        : 'h-[30px] px-2 rounded-md text-[10.5px] gap-1'
-                    } flex items-center font-semibold whitespace-nowrap shrink-0 cursor-pointer transition-colors border ${
-                      settings.smudgeMode
-                        ? 'bg-[#c9812e] border-[#e6b673]/60 text-white shadow-[0_2px_10px_rgba(201,129,46,0.45)]'
-                        : 'bg-[#23232b] border-[#31313d] text-[#b8bac4] hover:text-white hover:bg-[#2c2c36]'
-                    }`}
-                  >
-                    <span className="whitespace-nowrap">
-                      {settings.smudgeMode ? 'Smudge: On' : 'Smudge'}
-                    </span>
-                  </button>
+                  {(() => {
+                    const anySmudgeActive =
+                      !settings.eraserMode &&
+                      (settings.smudgeMode || settings.oilSmudge || tool === 'smudgeLasso');
+                    return (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (anySmudgeActive) {
+                            setSettings((prev) => ({
+                              ...prev,
+                              smudgeMode: false,
+                              wetSmudge: false,
+                              oilSmudge: false,
+                              oilMix: false,
+                            }));
+                            if (tool === 'smudgeLasso') {
+                              setTool(lastShapeToolRef.current || 'lasso');
+                            }
+                          } else {
+                            setSettings((prev) => ({
+                              ...prev,
+                              smudgeMode: true,
+                              eraserMode: false,
+                              washMode: false,
+                              pureNoise: false,
+                              hatchingCharcoal: false,
+                              mixerLasso: false,
+                            }));
+                          }
+                        }}
+                        aria-pressed={anySmudgeActive}
+                        title={`Toggle Smudge Blend Mode — click again to turn off all smudge modes (${formatShortcutLabel(shortcuts['mode:smudge'])})`}
+                        className={`${
+                          isPhotoshopHost
+                            ? 'h-[24px] px-1.5 rounded-md text-[10px] gap-1'
+                            : 'h-[30px] px-2 rounded-md text-[10.5px] gap-1'
+                        } flex items-center font-semibold whitespace-nowrap shrink-0 cursor-pointer transition-colors border ${
+                          anySmudgeActive
+                            ? 'bg-[#c9812e] border-[#e6b673]/60 text-white shadow-[0_2px_10px_rgba(201,129,46,0.45)]'
+                            : 'bg-[#23232b] border-[#31313d] text-[#b8bac4] hover:text-white hover:bg-[#2c2c36]'
+                        }`}
+                      >
+                        <span className="whitespace-nowrap">
+                          {anySmudgeActive ? 'Smudge: On' : 'Smudge'}
+                        </span>
+                      </button>
+                    );
+                  })()}
                   <button
                     type="button"
                     onClick={() => {
@@ -16047,6 +16839,8 @@ export function App() {
             }
             oilBrushActive={tool === 'oilBrush' || (settings.oilSmudge && !settings.eraserMode)}
             compact={isPhotoshopHost}
+            grayscalePreview={grayscalePreview}
+            onToggleGrayscalePreview={() => setGrayscalePreview((v) => !v)}
           />
         </div>
       )}
@@ -16156,6 +16950,7 @@ export function App() {
             tool={tool}
             settings={settings}
             fgColor={fgColor}
+            grayscalePreview={grayscalePreview}
             dirtyMode={dirtyMode}
             dirtyColors={
               tool === 'oilBrush' ||
@@ -16292,6 +17087,8 @@ export function App() {
               dirtyMode={dirtyMode}
               onToggleDirtyMode={() => handleSetDirtyMode(!dirtyMode)}
               dirtyColors={dirtyBrushColors}
+              grayscalePreview={grayscalePreview}
+              onToggleGrayscalePreview={() => setGrayscalePreview((v) => !v)}
               eyedropperActive={tool === 'eyedropper'}
               onToggleEyedropper={() => {
                 if (tool === 'eyedropper') {
@@ -16509,6 +17306,17 @@ export function App() {
               onPointerDown={(e) => e.stopPropagation()}
               className="absolute left-1/2 -translate-x-1/2 z-20 max-w-[97%] overflow-x-auto studio-scroll flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-[#19191e]/95 border border-[#3a3a48] shadow-[0_12px_32px_rgba(0,0,0,0.7)]"
             >
+              {!(transformSession.kind === 'shape' && !transformSession.srcCanvas) && (
+                <button
+                  type="button"
+                  onClick={commitTransform}
+                  title="Done — Apply Transform (Enter)"
+                  aria-label="Apply Transform"
+                  className="h-[28px] w-[32px] rounded-lg bg-[#2da44e] hover:bg-[#38b85b] text-white inline-flex items-center justify-center shrink-0 cursor-pointer shadow-[0_2px_10px_rgba(45,164,78,0.45)]"
+                >
+                  <Check className="w-4 h-4 stroke-[2.8]" />
+                </button>
+              )}
               <div className="flex items-center bg-[#23232c] p-0.5 rounded-lg shrink-0">
                 <button
                   type="button"
@@ -16765,18 +17573,6 @@ export function App() {
                 <X className="w-3.5 h-3.5" />
                 <span className="hidden sm:inline">Cancel</span>
               </button>
-              {!(transformSession.kind === 'shape' && !transformSession.srcCanvas) && (
-                <button
-                  type="button"
-                  onClick={commitTransform}
-                  title="Complete & Apply Transform (Tick)"
-                  aria-label="Apply Transform"
-                  className="h-[28px] px-3 rounded-lg bg-[#2da44e] hover:bg-[#38b85b] text-white inline-flex items-center gap-1 text-[11px] font-semibold whitespace-nowrap shrink-0 cursor-pointer shadow-[0_2px_10px_rgba(45,164,78,0.45)]"
-                >
-                  <Check className="w-4 h-4 stroke-[2.5]" />
-                  <span>Done</span>
-                </button>
-              )}
             </div>
           )}
 
@@ -17163,6 +17959,21 @@ export function App() {
                 onPointerDown={(e) => e.stopPropagation()}
                 className="absolute left-1/2 -translate-x-1/2 z-20 max-w-[96%] overflow-x-auto studio-scroll flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-[#19191e]/95 backdrop-blur-md border border-[#0284c7]/55 shadow-[0_12px_32px_rgba(0,0,0,0.72)]"
               >
+                {puppetSession && (
+                  <button
+                    type="button"
+                    onClick={() => commitPuppetSession()}
+                    title={
+                      puppetSession.psHostTarget
+                        ? 'Apply warped shape onto Photoshop layer (Enter)'
+                        : 'Fix Shape onto Canvas (Enter)'
+                    }
+                    aria-label="Fix Shape"
+                    className="h-[28px] w-[32px] rounded-lg bg-[#2da44e] hover:bg-[#38b85b] text-white inline-flex items-center justify-center shrink-0 cursor-pointer shadow-[0_2px_10px_rgba(45,164,78,0.45)]"
+                  >
+                    <Check className="w-4 h-4 stroke-[2.8]" />
+                  </button>
+                )}
                 <div className="flex items-center gap-1.5 shrink-0">
                   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" className="w-3.5 h-3.5 text-[#38bdf8] shrink-0">
                     <path d="M6.5 6.5l10.5-1.8 2.3 9-8 5.8-6.3-4.7z" strokeDasharray="2.5 2" />
@@ -17288,20 +18099,6 @@ export function App() {
                       <X className="w-3.5 h-3.5" />
                       <span className="hidden sm:inline">Cancel</span>
                     </button>
-                    <button
-                      type="button"
-                      onClick={() => commitPuppetSession()}
-                      title={
-                        puppetSession.psHostTarget
-                          ? 'Apply warped shape onto Photoshop layer (Enter)'
-                          : 'Fix Shape onto Canvas (Enter)'
-                      }
-                      aria-label="Fix Shape"
-                      className="h-[26px] px-2.5 rounded-md bg-[#2da44e] hover:bg-[#38b85b] text-white inline-flex items-center gap-1 text-[11px] font-semibold whitespace-nowrap shrink-0 cursor-pointer shadow-[0_2px_10px_rgba(45,164,78,0.45)]"
-                    >
-                      <Check className="w-3.5 h-3.5 stroke-[2.5]" />
-                      <span>Fix Shape</span>
-                    </button>
                   </>
                 )}
               </div>
@@ -17314,7 +18111,7 @@ export function App() {
             settings.canvasWetLook && (
               <DraggablePanel
                 panelId="tuning:canvasWet"
-                className="w-[300px] max-w-[92%] max-h-[56dvh] overflow-y-auto studio-scroll px-3 py-2 rounded-xl bg-[#19191e]/95 border border-[#3a3a48] shadow-[0_12px_32px_rgba(0,0,0,0.72)]"
+                className="w-[300px] max-w-[92%] max-h-[56dvh] overflow-y-auto studio-scroll-panel px-3 py-2 rounded-xl bg-[#19191e]/95 border border-[#3a3a48] shadow-[0_12px_32px_rgba(0,0,0,0.72)]"
               >
                 <div data-drag-handle="true" className="flex items-center justify-between gap-1.5 mb-1 cursor-grab active:cursor-grabbing touch-none">
                   <div className="flex items-center gap-1.5 min-w-0">
@@ -17469,7 +18266,7 @@ export function App() {
             activeTuningPopover === 'smudge' && (
               <DraggablePanel
                 panelId="tuning:smudge"
-                className="w-[304px] max-w-[92%] max-h-[54dvh] overflow-y-auto studio-scroll px-3 py-2 rounded-xl bg-[#19191e]/95 border border-[#e6b673]/35 shadow-[0_12px_32px_rgba(0,0,0,0.72)]"
+                className="w-[304px] max-w-[92%] max-h-[54dvh] overflow-y-auto studio-scroll-panel px-3 py-2 rounded-xl bg-[#19191e]/95 border border-[#e6b673]/35 shadow-[0_12px_32px_rgba(0,0,0,0.72)]"
               >
                 <div data-drag-handle="true" className="flex items-center justify-between gap-1.5 mb-1 cursor-grab active:cursor-grabbing touch-none">
                   <div className="flex items-center gap-1.5 min-w-0">
@@ -17756,7 +18553,7 @@ export function App() {
             activeTuningPopover === 'fan' && (
               <DraggablePanel
                 panelId="tuning:fan"
-                className="w-[304px] max-w-[92%] max-h-[54dvh] overflow-y-auto studio-scroll px-3 py-2 rounded-xl bg-[#19191e]/95 border border-[#60a5fa]/35 shadow-[0_12px_32px_rgba(0,0,0,0.72)]"
+                className="w-[304px] max-w-[92%] max-h-[54dvh] overflow-y-auto studio-scroll-panel px-3 py-2 rounded-xl bg-[#19191e]/95 border border-[#60a5fa]/35 shadow-[0_12px_32px_rgba(0,0,0,0.72)]"
               >
                 <div data-drag-handle="true" className="flex items-center justify-between gap-1.5 mb-1 cursor-grab active:cursor-grabbing touch-none">
                   <div className="flex items-center gap-1.5 min-w-0">
@@ -17849,7 +18646,7 @@ export function App() {
             activeTuningPopover === 'wash' && (
               <DraggablePanel
                 panelId="tuning:wash"
-                className="w-[304px] max-w-[92%] max-h-[54dvh] overflow-y-auto studio-scroll px-3 py-2 rounded-xl bg-[#19191e]/95 border border-[#38bdf8]/40 shadow-[0_12px_32px_rgba(0,0,0,0.72)]"
+                className="w-[304px] max-w-[92%] max-h-[54dvh] overflow-y-auto studio-scroll-panel px-3 py-2 rounded-xl bg-[#19191e]/95 border border-[#38bdf8]/40 shadow-[0_12px_32px_rgba(0,0,0,0.72)]"
               >
                 <div data-drag-handle="true" className="flex items-center justify-between gap-1.5 mb-1 cursor-grab active:cursor-grabbing touch-none">
                   <div className="flex items-center gap-1.5 min-w-0">
@@ -17943,7 +18740,7 @@ export function App() {
             activeTuningPopover === 'watercolor' && (
               <DraggablePanel
                 panelId="tuning:watercolor"
-                className="w-[304px] max-w-[92%] max-h-[54dvh] overflow-y-auto studio-scroll px-3 py-2 rounded-xl bg-[#19191e]/95 border border-[#38bdf8]/40 shadow-[0_12px_32px_rgba(0,0,0,0.72)]"
+                className="w-[304px] max-w-[92%] max-h-[54dvh] overflow-y-auto studio-scroll-panel px-3 py-2 rounded-xl bg-[#19191e]/95 border border-[#38bdf8]/40 shadow-[0_12px_32px_rgba(0,0,0,0.72)]"
               >
                 <div data-drag-handle="true" className="flex items-center justify-between gap-1.5 mb-1 cursor-grab active:cursor-grabbing touch-none">
                   <div className="flex items-center gap-1.5 min-w-0">
@@ -18041,7 +18838,7 @@ export function App() {
             activeTuningPopover === 'oil' && (
               <DraggablePanel
                 panelId="tuning:oil"
-                className="w-[304px] max-w-[92%] max-h-[54dvh] overflow-y-auto studio-scroll px-3 py-2 rounded-xl bg-[#19191e]/95 border border-[#60a5fa]/40 shadow-[0_12px_32px_rgba(0,0,0,0.72)]"
+                className="w-[304px] max-w-[92%] max-h-[54dvh] overflow-y-auto studio-scroll-panel px-3 py-2 rounded-xl bg-[#19191e]/95 border border-[#60a5fa]/40 shadow-[0_12px_32px_rgba(0,0,0,0.72)]"
               >
                 <div data-drag-handle="true" className="flex items-center justify-between gap-1.5 mb-1 cursor-grab active:cursor-grabbing touch-none">
                   <div className="flex items-center gap-1.5 min-w-0">
@@ -18187,7 +18984,7 @@ export function App() {
             activeTuningPopover === 'gouachePro' && (
               <DraggablePanel
                 panelId="tuning:gouachePro"
-                className="w-[310px] max-w-[92%] max-h-[56dvh] overflow-y-auto studio-scroll px-3 py-2 rounded-xl bg-[#1a1513]/95 border border-[#b85d3b]/55 shadow-[0_12px_32px_rgba(0,0,0,0.72)]"
+                className="w-[310px] max-w-[92%] max-h-[56dvh] overflow-y-auto studio-scroll-panel px-3 py-2 rounded-xl bg-[#1a1513]/95 border border-[#b85d3b]/55 shadow-[0_12px_32px_rgba(0,0,0,0.72)]"
               >
                 <div data-drag-handle="true" className="flex items-center justify-between gap-1.5 mb-1 cursor-grab active:cursor-grabbing touch-none">
                   <div className="flex items-center gap-1.5 min-w-0">
@@ -18366,7 +19163,7 @@ export function App() {
             activeTuningPopover === 'oilPro' && (
               <DraggablePanel
                 panelId="tuning:oilPro"
-                className="w-[310px] max-w-[92%] max-h-[56dvh] overflow-y-auto studio-scroll px-3 py-2 rounded-xl bg-[#1a150f]/95 border border-[#d97706]/55 shadow-[0_12px_32px_rgba(0,0,0,0.72)]"
+                className="w-[310px] max-w-[92%] max-h-[56dvh] overflow-y-auto studio-scroll-panel px-3 py-2 rounded-xl bg-[#1a150f]/95 border border-[#d97706]/55 shadow-[0_12px_32px_rgba(0,0,0,0.72)]"
               >
                 <div data-drag-handle="true" className="flex items-center justify-between gap-1.5 mb-1 cursor-grab active:cursor-grabbing touch-none">
                   <div className="flex items-center gap-1.5 min-w-0">
@@ -18511,7 +19308,7 @@ export function App() {
             activeTuningPopover === 'proBrush' && (
               <DraggablePanel
                 panelId="tuning:proBrush"
-                className="w-[310px] max-w-[92%] max-h-[56dvh] overflow-y-auto studio-scroll px-3 py-2 rounded-xl bg-[#0f171e]/95 border border-[#38bdf8]/55 shadow-[0_12px_32px_rgba(0,0,0,0.72)]"
+                className="w-[310px] max-w-[92%] max-h-[56dvh] overflow-y-auto studio-scroll-panel px-3 py-2 rounded-xl bg-[#0f171e]/95 border border-[#38bdf8]/55 shadow-[0_12px_32px_rgba(0,0,0,0.72)]"
               >
                 <div data-drag-handle="true" className="flex items-center justify-between gap-1.5 mb-1 cursor-grab active:cursor-grabbing touch-none">
                   <div className="flex items-center gap-1.5 min-w-0">
@@ -18666,7 +19463,7 @@ export function App() {
             activeTuningPopover === 'lasso' && (
               <DraggablePanel
                 panelId="tuning:lasso"
-                className="w-[308px] max-w-[92%] max-h-[54dvh] overflow-y-auto studio-scroll px-3 py-2 rounded-xl bg-[#19191e]/95 border border-[#4584f3]/45 shadow-[0_12px_32px_rgba(0,0,0,0.72)]"
+                className="w-[308px] max-w-[92%] max-h-[54dvh] overflow-y-auto studio-scroll-panel px-3 py-2 rounded-xl bg-[#19191e]/95 border border-[#4584f3]/45 shadow-[0_12px_32px_rgba(0,0,0,0.72)]"
               >
                 <div data-drag-handle="true" className="flex items-center justify-between gap-1.5 mb-1 cursor-grab active:cursor-grabbing touch-none">
                   <div className="flex items-center gap-1.5 min-w-0">
@@ -19309,10 +20106,15 @@ export function App() {
 
               <div
                 className={`${
-                  isPsCanvasMinimized ? 'flex-1 min-h-0' : isPhoneUi ? 'max-h-[28dvh]' : 'max-h-[34dvh]'
-                } overflow-y-auto studio-scroll p-2`}
+                  isPsCanvasMinimized ? 'flex-1 min-h-0 flex' : 'max-h-[34dvh] flex'
+                }`}
               >
-                {renderTabBody(mobileBottomTab)}
+                <StylusScrollArea
+                  contentClassName="p-2"
+                  railAriaLabel="Scroll mobile settings panel"
+                >
+                  {renderTabBody(mobileBottomTab)}
+                </StylusScrollArea>
               </div>
             </div>
           )}

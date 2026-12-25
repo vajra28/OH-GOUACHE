@@ -52,6 +52,7 @@ interface SketchbookLibraryProps {
 type ViewMode = 'book' | 'grid';
 
 const QUICK_SIZES: Array<{ label: string; w: number; h: number }> = [
+  { label: 'Widescreen', w: 2200, h: 1240 },
   { label: 'Landscape', w: 2200, h: 1570 },
   { label: 'Portrait', w: 1570, h: 2200 },
   { label: 'Square', w: 1800, h: 1800 },

@@ -5,6 +5,7 @@ import {
   ChevronDown,
   ChevronUp,
   ClipboardCopy,
+  Contrast,
   Crop,
   Download,
   Droplets,
@@ -51,10 +52,15 @@ import {
 import {
   ColorPanelMode,
   InlineColorWheel,
-  SliderControl,
   readStoredColorPanelMode,
   writeStoredColorPanelMode,
 } from './BrushStudioControls';
+import { StylusScrollArea } from './StylusScrollArea';
+import {
+  isBrushTool,
+  isShapeTool,
+  resolveActiveToolContext,
+} from '../utils/activeToolContext';
 
 type Rgb = [number, number, number];
 type StudioTabId = 'rig' | 'paint' | 'presets' | 'brush' | 'edge' | 'spen';
@@ -282,6 +288,8 @@ export interface PhoneStudioHudProps {
   dirtyColors: number[] | null;
   eyedropperActive: boolean;
   onToggleEyedropper: () => void;
+  grayscalePreview?: boolean;
+  onToggleGrayscalePreview?: () => void;
   historyCounts: { undo: number; redo: number };
   onUndo: () => void;
   onRedo: () => void;
@@ -358,11 +366,7 @@ const SHORT_LABELS: Partial<Record<ToolId, string>> = {
   boneReparent: 'Parent',
 };
 
-function defaultTabForTool(tool: ToolId, animationMode: boolean): StudioTabId {
-  if (SHAPE_TOOL_IDS.includes(tool)) return 'edge';
-  if (tool === 'oilBrush' || tool === 'washBrush' || tool === 'watercolorBrush') return 'paint';
-  if (BRUSH_TOOL_IDS.includes(tool)) return 'brush';
-  if (tool === 'penTool' || tool === 'tapeTool' || tool === 'puppetTool') return 'spen';
+function defaultTabForTool(tool: ToolId, settings: BrushSettings, animationMode: boolean): StudioTabId {
   if (
     animationMode &&
     (tool === 'bonePose' ||
@@ -375,26 +379,13 @@ function defaultTabForTool(tool: ToolId, animationMode: boolean): StudioTabId {
   ) {
     return 'rig';
   }
+  // Always open the focused, context-aware active tool/mode/FX settings panel
+  void settings;
   return 'brush';
 }
 
-function categoryNameForTool(tool: ToolId, animationMode: boolean): string {
-  if (SHAPE_TOOL_IDS.includes(tool)) return 'Shape';
-  if (tool === 'oilBrush') return 'Oil';
-  if (BRUSH_TOOL_IDS.includes(tool)) return 'Brush';
-  if (
-    animationMode &&
-    (tool === 'bonePose' ||
-      tool === 'boneAdd' ||
-      tool === 'boneReparent' ||
-      tool === 'boneBind' ||
-      tool === 'vectorShape' ||
-      tool === 'liquidShape' ||
-      tool === 'pointTweak')
-  ) {
-    return 'Rig';
-  }
-  return 'Tool';
+function categoryNameForTool(tool: ToolId, settings: BrushSettings, animationMode: boolean): string {
+  return resolveActiveToolContext(tool, settings, animationMode).shortLabel;
 }
 
 export const PhoneStudioHud: React.FC<PhoneStudioHudProps> = ({
@@ -419,6 +410,8 @@ export const PhoneStudioHud: React.FC<PhoneStudioHudProps> = ({
   dirtyColors,
   eyedropperActive,
   onToggleEyedropper,
+  grayscalePreview = false,
+  onToggleGrayscalePreview,
   historyCounts,
   onUndo,
   onRedo,
@@ -459,12 +452,24 @@ export const PhoneStudioHud: React.FC<PhoneStudioHudProps> = ({
   isOnline,
 }) => {
   const hudRootRef = useRef<HTMLDivElement>(null);
+  const lastShapeToolRef = useRef<ToolId>('lasso');
+  const lastBrushToolRef = useRef<ToolId>('brushTool');
   const [openDropdown, setOpenDropdown] = useState<OpenDropdown>(null);
-  const [studioTab, setStudioTab] = useState<StudioTabId>(() => defaultTabForTool(tool, animationMode));
+  const [studioTab, setStudioTab] = useState<StudioTabId>(() =>
+    defaultTabForTool(tool, settings, animationMode)
+  );
   const [colorCollapsed, setColorCollapsed] = useState(false);
   const [colorPanelMode, setColorPanelMode] = useState<ColorPanelMode>(() => readStoredColorPanelMode());
   const [valueLock, setValueLock] = useState(false);
   const [lockedL, setLockedL] = useState<number>(() => rgbToLab(...fgColor)[0]);
+
+  useEffect(() => {
+    if (tool === 'lasso' || tool === 'rectMarquee' || tool === 'ellipseMarquee') {
+      lastShapeToolRef.current = tool;
+    } else if (isBrushTool(tool)) {
+      lastBrushToolRef.current = tool;
+    }
+  }, [tool]);
 
   const sideTabsKey = sideTabs.map((t) => t.id).join(',');
   const prevToolRef = useRef<{ tool: ToolId; animationMode: boolean }>({ tool, animationMode });
@@ -474,14 +479,14 @@ export const PhoneStudioHud: React.FC<PhoneStudioHudProps> = ({
     const prev = prevToolRef.current;
     if (prev.tool !== tool || prev.animationMode !== animationMode) {
       prevToolRef.current = { tool, animationMode };
-      const next = defaultTabForTool(tool, animationMode);
+      const next = defaultTabForTool(tool, settings, animationMode);
       if (sideTabs.some((t) => t.id === next)) {
         setStudioTab(next);
       } else if (sideTabs.length > 0) {
         setStudioTab(sideTabs[0].id);
       }
     }
-  }, [tool, animationMode, sideTabs]);
+  }, [tool, settings, animationMode, sideTabs]);
 
   // Only fall back if the currently open tab is no longer available (e.g. exiting Animation Mode while on Rig)
   useEffect(() => {
@@ -699,36 +704,30 @@ export const PhoneStudioHud: React.FC<PhoneStudioHudProps> = ({
   const safeLeft = 'max(6px, env(safe-area-inset-left, 0px))';
   const safeRight = 'max(6px, env(safe-area-inset-right, 0px))';
 
-  const activeCategoryLabel = categoryNameForTool(tool, animationMode);
-  const toggleToolIconBtn = (item: PhoneToolItem) => {
-    const active = tool === item.id;
-    return (
-      <button
-        key={item.id}
-        type="button"
-        onClick={() => selectTool(item.id)}
-        title={item.label}
-        aria-label={item.label}
-        aria-pressed={active}
-        className={`h-[36px] min-w-[38px] px-1 rounded-lg flex flex-col items-center justify-center gap-0.5 shrink-0 cursor-pointer transition-colors ${
-          active
-            ? item.id === 'smudgeLasso'
-              ? 'bg-[#c9812e] text-white shadow-[0_1px_8px_rgba(201,129,46,0.5)]'
-              : item.id === 'puppetTool'
-              ? 'bg-[#0284c7] text-white shadow-[0_1px_8px_rgba(2,132,199,0.5)]'
-              : settings.eraserMode && (SHAPE_TOOL_IDS.includes(item.id) || BRUSH_TOOL_IDS.includes(item.id))
-              ? 'bg-[#d94848] text-white shadow-[0_1px_8px_rgba(217,72,72,0.5)]'
-              : 'bg-[#4584f3] text-white shadow-[0_1px_8px_rgba(69,132,243,0.5)]'
-            : 'text-[#c9cdd9] hover:text-white hover:bg-white/10'
-        }`}
-      >
-        <span className="scale-[0.86] flex items-center justify-center leading-none">{item.icon}</span>
-        <span className="text-[7.5px] font-medium leading-none tracking-tight whitespace-nowrap">
-          {SHORT_LABELS[item.id] ?? item.label}
-        </span>
-      </button>
-    );
-  };
+  const activeCtx = resolveActiveToolContext(tool, settings, animationMode);
+  const activeCategoryLabel = categoryNameForTool(tool, settings, animationMode);
+  const currentlyShapeLike = isShapeTool(tool);
+  const currentlyBrushLike = isBrushTool(tool);
+  const nextToggleTarget: ToolId = currentlyShapeLike
+    ? lastBrushToolRef.current
+    : currentlyBrushLike
+    ? lastShapeToolRef.current
+    : 'lasso';
+  const displayToggleToolId: ToolId =
+    currentlyShapeLike || currentlyBrushLike ? tool : lastShapeToolRef.current;
+  const displayToggleItem =
+    toolItems.find((t) => t.id === displayToggleToolId) ??
+    (currentlyBrushLike ? brushItem : lassoItem);
+  const displayToggleLabel = displayToggleItem
+    ? SHORT_LABELS[displayToggleItem.id] ?? displayToggleItem.label
+    : currentlyBrushLike
+    ? 'Brush'
+    : 'Lasso';
+  const nextToggleItem =
+    toolItems.find((t) => t.id === nextToggleTarget) ??
+    (currentlyShapeLike ? brushItem : lassoItem);
+  const nextToggleLabel =
+    nextToggleItem ? SHORT_LABELS[nextToggleItem.id] ?? nextToggleItem.label : currentlyShapeLike ? 'Brush' : 'Lasso';
 
   // Pure Zen Mode
   if (hudHidden) {
@@ -948,23 +947,41 @@ export const PhoneStudioHud: React.FC<PhoneStudioHudProps> = ({
                       <Pipette className="w-2.5 h-2.5" />
                     </button>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => setOpenDropdown((p) => (p === 'colorMode' ? null : 'colorMode'))}
-                    aria-expanded={openDropdown === 'colorMode'}
-                    title="Color mode & Value Lock"
-                    className={`w-[46px] h-[17px] px-1 rounded-md border text-[7.5px] font-semibold uppercase tracking-wide inline-flex items-center justify-center gap-0.5 cursor-pointer transition-colors ${
-                      valueLock
-                        ? 'bg-[#b45309]/35 border-[#fbbf24]/70 text-[#fde68a]'
-                        : openDropdown === 'colorMode'
-                        ? 'bg-[#4584f3] border-[#8ab4ff] text-white'
-                        : 'bg-white/6 border-white/14 text-[#cfd3df]'
-                    }`}
-                  >
-                    {valueLock && <Lock className="w-2 h-2 shrink-0" />}
-                    <span>{colorModeLabel}</span>
-                    <ChevronDown className={`w-2 h-2 shrink-0 transition-transform ${openDropdown === 'colorMode' ? 'rotate-180' : ''}`} />
-                  </button>
+                  <div className="flex items-center gap-0.5">
+                    <button
+                      type="button"
+                      onClick={() => setOpenDropdown((p) => (p === 'colorMode' ? null : 'colorMode'))}
+                      aria-expanded={openDropdown === 'colorMode'}
+                      title="Color mode & Value Lock"
+                      className={`w-[42px] h-[17px] px-0.5 rounded-md border text-[7.5px] font-semibold uppercase tracking-wide inline-flex items-center justify-center gap-0.5 cursor-pointer transition-colors ${
+                        valueLock
+                          ? 'bg-[#b45309]/35 border-[#fbbf24]/70 text-[#fde68a]'
+                          : openDropdown === 'colorMode'
+                          ? 'bg-[#4584f3] border-[#8ab4ff] text-white'
+                          : 'bg-white/6 border-white/14 text-[#cfd3df]'
+                      }`}
+                    >
+                      {valueLock && <Lock className="w-2 h-2 shrink-0" />}
+                      <span>{colorModeLabel}</span>
+                      <ChevronDown className={`w-2 h-2 shrink-0 transition-transform ${openDropdown === 'colorMode' ? 'rotate-180' : ''}`} />
+                    </button>
+                    {onToggleGrayscalePreview && (
+                      <button
+                        type="button"
+                        onClick={onToggleGrayscalePreview}
+                        aria-pressed={grayscalePreview}
+                        title={grayscalePreview ? 'B&W Value Check: On (tap to restore color)' : 'B&W Value Check (view artwork in grayscale)'}
+                        aria-label="Toggle B&W grayscale value check"
+                        className={`w-[24px] h-[17px] rounded-md border text-[7px] font-bold uppercase inline-flex items-center justify-center cursor-pointer transition-colors ${
+                          grayscalePreview
+                            ? 'bg-[#e8eaef] border-white text-[#121216] shadow-[0_0_8px_rgba(255,255,255,0.4)]'
+                            : 'bg-white/6 border-white/14 text-[#cfd3df]'
+                        }`}
+                      >
+                        B&amp;W
+                      </button>
+                    )}
+                  </div>
                 </div>
 
                 {/* Mode-Switched Color Controls: HSB Sliders | Color Wheel | LAB Sliders */}
@@ -1164,10 +1181,30 @@ export const PhoneStudioHud: React.FC<PhoneStudioHudProps> = ({
               isLandscape ? 'max-w-[calc(100%-8px)]' : 'max-w-full'
             } flex items-center gap-0.5 p-0.5 rounded-xl bg-[#16161b]/88 backdrop-blur-md border border-white/12 shadow-[0_8px_22px_rgba(0,0,0,0.52)]`}
           >
-            {/* Horizontally scrollable quick Lasso/Brush + 5 requested categories */}
+            {/* Horizontally scrollable single smart Lasso/Brush toggle + 5 categories */}
             <div className="flex items-center gap-0.5 overflow-x-auto overflow-y-hidden studio-scroll min-w-0 pr-0.5">
-              {lassoItem && toggleToolIconBtn(lassoItem)}
-              {brushItem && toggleToolIconBtn(brushItem)}
+              <button
+                type="button"
+                onClick={() => selectTool(nextToggleTarget)}
+                title={`${displayToggleLabel} — tap to switch to ${nextToggleLabel}`}
+                aria-label={`${displayToggleLabel} — tap to switch to ${nextToggleLabel}`}
+                className={`relative h-[36px] min-w-[44px] px-1.5 rounded-lg flex flex-col items-center justify-center gap-0.5 shrink-0 cursor-pointer transition-colors ${
+                  settings.eraserMode && (currentlyShapeLike || currentlyBrushLike)
+                    ? 'bg-[#d94848] text-white shadow-[0_1px_8px_rgba(217,72,72,0.5)]'
+                    : tool === 'smudgeLasso'
+                    ? 'bg-[#c9812e] text-white shadow-[0_1px_8px_rgba(201,129,46,0.5)]'
+                    : currentlyShapeLike || currentlyBrushLike
+                    ? 'bg-[#4584f3] text-white shadow-[0_1px_8px_rgba(69,132,243,0.5)]'
+                    : 'bg-white/8 text-[#dce0ea] hover:text-white hover:bg-white/14'
+                }`}
+              >
+                <span className="scale-[0.86] flex items-center justify-center leading-none">
+                  {displayToggleItem?.icon}
+                </span>
+                <span className="text-[7.5px] font-semibold leading-none tracking-tight whitespace-nowrap">
+                  {displayToggleLabel}
+                </span>
+              </button>
 
               <div className="w-px h-6 bg-white/14 mx-0.5 shrink-0" aria-hidden="true" />
 
@@ -1326,23 +1363,29 @@ export const PhoneStudioHud: React.FC<PhoneStudioHudProps> = ({
                 if (openDropdown === 'toolSettings') {
                   setOpenDropdown(null);
                 } else {
-                  setStudioTab(defaultTabForTool(tool, animationMode));
+                  setStudioTab(defaultTabForTool(tool, settings, animationMode));
                   setOpenDropdown('toolSettings');
                 }
               }}
               aria-expanded={openDropdown === 'toolSettings'}
               aria-label="Current Tool Settings"
               title="Current Tool Settings"
-              className={`h-[36px] px-1.5 rounded-lg flex flex-col items-center justify-center gap-0.5 shrink-0 cursor-pointer transition-colors ${
+              className={`h-[36px] px-2 rounded-lg flex flex-col items-center justify-center gap-0.5 shrink-0 cursor-pointer transition-colors ${
                 openDropdown === 'toolSettings'
                   ? 'bg-[#4584f3] text-white'
                   : 'bg-white/8 text-[#e5e8f2] hover:bg-white/14'
               }`}
             >
-              <ChevronDown
-                className={`w-3.5 h-3.5 transition-transform ${openDropdown === 'toolSettings' ? 'rotate-180' : ''}`}
-              />
-              <span className="text-[7.5px] font-semibold leading-none whitespace-nowrap">
+              <span className="flex items-center gap-1 leading-none">
+                <span
+                  className="w-1.5 h-1.5 rounded-full shrink-0"
+                  style={{ backgroundColor: openDropdown === 'toolSettings' ? '#ffffff' : activeCtx.accent }}
+                />
+                <ChevronDown
+                  className={`w-3 h-3 transition-transform ${openDropdown === 'toolSettings' ? 'rotate-180' : ''}`}
+                />
+              </span>
+              <span className="text-[7.5px] font-semibold leading-none whitespace-nowrap max-w-[66px] truncate">
                 {activeCategoryLabel}
               </span>
             </button>
@@ -1512,17 +1555,67 @@ export const PhoneStudioHud: React.FC<PhoneStudioHudProps> = ({
                 <button
                   type="button"
                   onClick={() => {
-                    setSettings((prev) => ({
-                      ...prev,
-                      wetSmudge: true,
-                      oilSmudge: false,
-                      smudgeMode: !(prev.smudgeMode && prev.wetSmudge && !prev.oilSmudge),
-                      eraserMode: false,
-                      washMode: false,
-                      pureNoise: false,
-                      hatchingCharcoal: false,
-                      mixerLasso: false,
-                    }));
+                    const anyOn =
+                      !settings.eraserMode &&
+                      (settings.smudgeMode || settings.oilSmudge || tool === 'smudgeLasso');
+                    if (anyOn) {
+                      setSettings((prev) => ({
+                        ...prev,
+                        smudgeMode: false,
+                        wetSmudge: false,
+                        oilSmudge: false,
+                        oilMix: false,
+                      }));
+                      if (tool === 'smudgeLasso') selectTool(lastShapeToolRef.current || 'lasso');
+                    } else {
+                      setSettings((prev) => ({
+                        ...prev,
+                        smudgeMode: true,
+                        wetSmudge: false,
+                        oilSmudge: false,
+                        oilMix: false,
+                        eraserMode: false,
+                        washMode: false,
+                        pureNoise: false,
+                        hatchingCharcoal: false,
+                        mixerLasso: false,
+                      }));
+                    }
+                    setOpenDropdown(null);
+                  }}
+                  className={`h-[40px] px-2.5 rounded-xl flex flex-col items-center justify-center gap-0.5 cursor-pointer border ${
+                    !settings.eraserMode && (settings.smudgeMode || settings.oilSmudge || tool === 'smudgeLasso')
+                      ? 'bg-[#c9812e] border-[#fde68a] text-white'
+                      : 'bg-white/6 border-white/10 text-[#dce0ea]'
+                  }`}
+                >
+                  <Blend className="w-3.5 h-3.5" />
+                  <span className="text-[8.5px] font-semibold leading-none">
+                    {!settings.eraserMode && (settings.smudgeMode || settings.oilSmudge || tool === 'smudgeLasso')
+                      ? 'Turn Off'
+                      : 'Smudge'}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSettings((prev) => {
+                      const turningOff = prev.smudgeMode && prev.wetSmudge && !prev.oilSmudge;
+                      return turningOff
+                        ? { ...prev, smudgeMode: false, wetSmudge: false, oilSmudge: false, oilMix: false }
+                        : {
+                            ...prev,
+                            wetSmudge: true,
+                            oilSmudge: false,
+                            oilMix: false,
+                            smudgeMode: true,
+                            eraserMode: false,
+                            washMode: false,
+                            pureNoise: false,
+                            hatchingCharcoal: false,
+                            mixerLasso: false,
+                          };
+                    });
                     setOpenDropdown(null);
                   }}
                   className={`h-[40px] px-2.5 rounded-xl flex flex-col items-center justify-center gap-0.5 cursor-pointer border ${
@@ -1537,18 +1630,24 @@ export const PhoneStudioHud: React.FC<PhoneStudioHudProps> = ({
                 <button
                   type="button"
                   onClick={() => {
-                    setSettings((prev) => ({
-                      ...prev,
-                      oilSmudge: !prev.oilSmudge,
-                      wetSmudge: false,
-                      smudgeMode: !prev.oilSmudge,
-                      eraserMode: false,
-                      washMode: false,
-                      proMode: false,
-                      pureNoise: false,
-                      hatchingCharcoal: false,
-                      mixerLasso: false,
-                    }));
+                    setSettings((prev) => {
+                      const turningOff = prev.oilSmudge && !prev.oilMix;
+                      return turningOff
+                        ? { ...prev, smudgeMode: false, wetSmudge: false, oilSmudge: false, oilMix: false }
+                        : {
+                            ...prev,
+                            oilSmudge: true,
+                            oilMix: false,
+                            wetSmudge: false,
+                            smudgeMode: true,
+                            eraserMode: false,
+                            washMode: false,
+                            proMode: false,
+                            pureNoise: false,
+                            hatchingCharcoal: false,
+                            mixerLasso: false,
+                          };
+                    });
                     setOpenDropdown(null);
                   }}
                   className={`h-[40px] px-2.5 rounded-xl flex flex-col items-center justify-center gap-0.5 cursor-pointer border ${
@@ -1563,19 +1662,24 @@ export const PhoneStudioHud: React.FC<PhoneStudioHudProps> = ({
                 <button
                   type="button"
                   onClick={() => {
-                    setSettings((prev) => ({
-                      ...prev,
-                      oilSmudge: true,
-                      oilMix: !(prev.oilSmudge && prev.oilMix),
-                      wetSmudge: false,
-                      smudgeMode: !(prev.oilSmudge && prev.oilMix),
-                      eraserMode: false,
-                      washMode: false,
-                      proMode: false,
-                      pureNoise: false,
-                      hatchingCharcoal: false,
-                      mixerLasso: false,
-                    }));
+                    setSettings((prev) => {
+                      const turningOff = prev.oilSmudge && prev.oilMix;
+                      return turningOff
+                        ? { ...prev, smudgeMode: false, wetSmudge: false, oilSmudge: false, oilMix: false }
+                        : {
+                            ...prev,
+                            oilSmudge: true,
+                            oilMix: true,
+                            wetSmudge: false,
+                            smudgeMode: true,
+                            eraserMode: false,
+                            washMode: false,
+                            proMode: false,
+                            pureNoise: false,
+                            hatchingCharcoal: false,
+                            mixerLasso: false,
+                          };
+                    });
                     setOpenDropdown(null);
                   }}
                   className={`h-[40px] px-2.5 rounded-xl flex flex-col items-center justify-center gap-0.5 cursor-pointer border ${
@@ -2182,6 +2286,24 @@ export const PhoneStudioHud: React.FC<PhoneStudioHudProps> = ({
                     {valueLock ? `L${Math.round(lockedL)}` : 'Off'}
                   </span>
                 </button>
+                {onToggleGrayscalePreview && (
+                  <button
+                    type="button"
+                    onClick={onToggleGrayscalePreview}
+                    aria-pressed={grayscalePreview}
+                    className={`w-full h-[30px] px-2.5 rounded-xl text-[11px] font-semibold flex items-center justify-between cursor-pointer border transition-colors ${
+                      grayscalePreview
+                        ? 'bg-[#e8eaef] border-white text-[#121216]'
+                        : 'border-transparent text-[#dce0ea] hover:bg-white/10'
+                    }`}
+                  >
+                    <span className="inline-flex items-center gap-1.5">
+                      <Contrast className="w-3.5 h-3.5" />
+                      <span>B&amp;W Value Check</span>
+                    </span>
+                    <span className="text-[9.5px] font-mono">{grayscalePreview ? 'On' : 'Off'}</span>
+                  </button>
+                )}
               </div>
             )}
 
@@ -2191,17 +2313,18 @@ export const PhoneStudioHud: React.FC<PhoneStudioHudProps> = ({
                 className={`pointer-events-auto ${
                   openDropdown === 'toolSettings'
                     ? isLandscape
-                      ? 'w-[min(324px,calc(100%-116px))]'
-                      : 'w-[min(324px,100%)]'
+                      ? 'w-[min(344px,calc(100%-116px))]'
+                      : 'w-[min(344px,100%)]'
                     : isLandscape
-                    ? 'w-[min(316px,calc(100%-48px))]'
-                    : 'w-[min(316px,100%)]'
+                    ? 'w-[min(336px,calc(100%-48px))]'
+                    : 'w-[min(336px,100%)]'
                 } max-h-full flex flex-col rounded-2xl bg-[#16161b]/95 backdrop-blur-md border border-white/15 shadow-[0_18px_44px_rgba(0,0,0,0.8)] overflow-hidden`}
               >
                 <div className="px-2 pt-1.5 pb-1.5 border-b border-white/10 flex items-center justify-between gap-1 shrink-0">
                   <div className="flex items-center gap-0.5 overflow-x-auto studio-scroll min-w-0">
                     {sideTabs.map((tab) => {
                       const active = studioTab === tab.id;
+                      const tabText = tab.id === 'brush' ? 'Tool' : tab.label;
                       return (
                         <button
                           key={tab.id}
@@ -2213,12 +2336,25 @@ export const PhoneStudioHud: React.FC<PhoneStudioHudProps> = ({
                               : 'text-[#9ea3b2] hover:text-white hover:bg-white/8'
                           }`}
                         >
-                          {tab.label}
+                          {tabText}
                         </button>
                       );
                     })}
                   </div>
                   <div className="flex items-center gap-0.5 shrink-0">
+                    {openDropdown === 'toolSettings' && tapeStripsCount > 0 && (
+                      <button
+                        type="button"
+                        onClick={onToggleTape}
+                        className={`h-[24px] px-1.5 rounded-md text-[9.5px] font-semibold border cursor-pointer mr-0.5 ${
+                          tapeEnabled
+                            ? 'bg-[#1d4ed8] border-[#60a5fa]/85 text-white'
+                            : 'bg-white/6 border-white/10 text-[#93c5fd]'
+                        }`}
+                      >
+                        {tapeEnabled ? 'Tape' : 'Peeled'}
+                      </button>
+                    )}
                     <button
                       type="button"
                       onClick={onResetSettings}
@@ -2239,147 +2375,17 @@ export const PhoneStudioHud: React.FC<PhoneStudioHudProps> = ({
                   </div>
                 </div>
 
-                {openDropdown === 'toolSettings' && (
-                  <div className="px-2 py-1.5 border-b border-white/8 flex flex-wrap gap-1 shrink-0 bg-white/[0.02]">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        const next = !settings.smudgeMode;
-                        setSettings((prev) => ({
-                          ...prev,
-                          smudgeMode: next,
-                          oilSmudge: next ? prev.oilSmudge : false,
-                          eraserMode: next ? false : prev.eraserMode,
-                          washMode: next ? false : prev.washMode,
-                          pureNoise: next ? false : prev.pureNoise,
-                          hatchingCharcoal: next ? false : prev.hatchingCharcoal,
-                          mixerLasso: next ? false : prev.mixerLasso,
-                        }));
-                      }}
-                      className={`h-[24px] px-2 rounded-md text-[9.5px] font-semibold border cursor-pointer ${
-                        settings.smudgeMode && !settings.oilSmudge && !settings.wetSmudge
-                          ? 'bg-[#c9812e] border-[#e6b673]/60 text-white'
-                          : 'bg-white/6 border-white/10 text-[#c8ccd8]'
-                      }`}
-                    >
-                      Smudge
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setSettings((prev) => ({
-                          ...prev,
-                          wetSmudge: !prev.wetSmudge || prev.oilSmudge,
-                          oilSmudge: false,
-                          smudgeMode: !prev.wetSmudge || prev.oilSmudge,
-                          eraserMode: false,
-                          washMode: false,
-                          pureNoise: false,
-                          hatchingCharcoal: false,
-                          mixerLasso: false,
-                        }))
-                      }
-                      className={`h-[24px] px-2 rounded-md text-[9.5px] font-semibold border cursor-pointer ${
-                        settings.wetSmudge && !settings.oilSmudge && settings.smudgeMode
-                          ? 'bg-[#0f766e] border-[#2dd4bf]/75 text-white'
-                          : 'bg-white/6 border-white/10 text-[#c8ccd8]'
-                      }`}
-                    >
-                      Wet Smudge
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setSettings((prev) => ({
-                          ...prev,
-                          oilSmudge: !prev.oilSmudge,
-                          wetSmudge: false,
-                          smudgeMode: !prev.oilSmudge,
-                          eraserMode: false,
-                          washMode: false,
-                          proMode: false,
-                          pureNoise: false,
-                          hatchingCharcoal: false,
-                          mixerLasso: false,
-                        }))
-                      }
-                      className={`h-[24px] px-2 rounded-md text-[9.5px] font-semibold border cursor-pointer ${
-                        settings.oilSmudge && !settings.eraserMode
-                          ? 'bg-[#b45309] border-[#fbbf24]/80 text-white'
-                          : 'bg-white/6 border-white/10 text-[#c8ccd8]'
-                      }`}
-                    >
-                      Oil Smudge
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setSettings((prev) => ({
-                          ...prev,
-                          mixerLasso: !prev.mixerLasso,
-                          pureNoise: !prev.mixerLasso ? false : prev.pureNoise,
-                          hatchingCharcoal: !prev.mixerLasso ? false : prev.hatchingCharcoal,
-                          proMode: !prev.mixerLasso ? false : prev.proMode,
-                          washMode: !prev.mixerLasso ? false : prev.washMode,
-                          smudgeMode: !prev.mixerLasso ? false : prev.smudgeMode,
-                          oilSmudge: !prev.mixerLasso ? false : prev.oilSmudge,
-                          eraserMode: !prev.mixerLasso ? false : prev.eraserMode,
-                        }))
-                      }
-                      className={`h-[24px] px-2 rounded-md text-[9.5px] font-semibold border cursor-pointer ${
-                        settings.mixerLasso && !settings.eraserMode
-                          ? 'bg-[#9333ea] border-[#e879f9]/80 text-white'
-                          : 'bg-white/6 border-white/10 text-[#c8ccd8]'
-                      }`}
-                    >
-                      Mix Noise
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => updateSetting('oilWetLook', !settings.oilWetLook)}
-                      className={`h-[24px] px-2 rounded-md text-[9.5px] font-semibold border cursor-pointer ${
-                        settings.oilWetLook && !settings.canvasWetLook
-                          ? 'bg-[#1f6feb] border-[#7ab8ff]/70 text-white'
-                          : 'bg-white/6 border-white/10 text-[#c8ccd8]'
-                      }`}
-                    >
-                      Oil Wet
-                    </button>
-                    <button
-                      type="button"
-                      onClick={onToggleTape}
-                      className={`h-[24px] px-2 rounded-md text-[9.5px] font-semibold border cursor-pointer ${
-                        tapeEnabled && tapeStripsCount > 0
-                          ? 'bg-[#1d4ed8] border-[#60a5fa]/85 text-white'
-                          : 'bg-white/6 border-white/10 text-[#c8ccd8]'
-                      }`}
-                    >
-                      {tapeStripsCount > 0 ? (tapeEnabled ? 'Tape On' : 'Peeled') : 'Tape'}
-                    </button>
-                  </div>
-                )}
-
-                <div className="flex-1 min-h-0 overflow-y-auto studio-scroll p-2 space-y-2">
+                <StylusScrollArea
+                  contentClassName="p-2 space-y-2"
+                  railAriaLabel="Scroll tool settings"
+                >
                   {studioTab === 'brush' && lastAutoDeg !== null && (
                     <div className="text-[9.5px] font-mono tabular-nums text-[#8f94a3]">
-                      {lastAutoDeg}°
+                      Auto angle: {lastAutoDeg}°
                     </div>
                   )}
                   {renderTabBody(studioTab)}
-                  {openDropdown === 'toolSettings' && (
-                    <div className="pt-1 border-t border-white/10">
-                      <SliderControl
-                        label="Dry Scale"
-                        value={settings.dryScale}
-                        min={25}
-                        max={300}
-                        step={5}
-                        suffix="%"
-                        onChange={(v) => updateSetting('dryScale', v)}
-                      />
-                    </div>
-                  )}
-                </div>
+                </StylusScrollArea>
               </div>
             )}
           </div>

@@ -191,6 +191,7 @@ interface PaintCanvasProps {
   onPuppetDragEnd?: () => void;
   animTrackOverlays?: AnimTrackOverlay[];
   animTrackVersion?: number;
+  grayscalePreview?: boolean;
 }
 
 const EMPTY_TAPE_STRIPS: MaskingTapeStrip[] = [];
@@ -275,6 +276,7 @@ export const PaintCanvas = React.forwardRef<PaintCanvasHandle, PaintCanvasProps>
       onPuppetDragEnd,
       animTrackOverlays = EMPTY_TRACK_OVERLAYS,
       animTrackVersion = 0,
+      grayscalePreview = false,
     },
     ref
   ) => {
@@ -5956,7 +5958,9 @@ export const PaintCanvas = React.forwardRef<PaintCanvasHandle, PaintCanvasProps>
             ref={displayCanvasRef}
             width={docW}
             height={docH}
-            className="block w-full h-full pointer-events-none transform-gpu"
+            className={`block w-full h-full pointer-events-none transform-gpu ${
+              grayscalePreview ? 'grayscale' : ''
+            }`}
           />
           <canvas
             ref={overlayCanvasRef}
