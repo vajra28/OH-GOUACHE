@@ -20,11 +20,14 @@ import {
   Layers as LayersIcon,
   Lightbulb,
   Lock,
+  Magnet,
   Maximize2,
   Menu,
   Minimize2,
   Move,
   Paintbrush,
+  Pin,
+  PinOff,
   Pipette,
   Redo2,
   RotateCcw,
@@ -111,6 +114,372 @@ const QUICK_SWATCHES: Rgb[] = [
   [92, 68, 54],
   [26, 26, 32],
 ];
+
+type PanelId = 'color' | 'dynamics' | 'tools';
+type PanelRect = { x: number; y: number; w: number; h: number };
+type PanelSeams = { top: boolean; bottom: boolean; left: boolean; right: boolean };
+type ToolsLayout = 'horizontal' | 'vertical';
+
+const EMPTY_SEAMS: PanelSeams = { top: false, bottom: false, left: false, right: false };
+const PANEL_MARGIN = 6;
+const PANEL_GAP = 2;
+const SNAP_THRESHOLD = 18;
+const ALIGN_THRESHOLD = 14;
+const COLOR_PANEL_MAX_SCALE = 2.0;
+const DYNAMICS_PANEL_MAX_SCALE = 2.0;
+const TOOLS_PANEL_MAX_SCALE = 1.4;
+
+function createEmptyAllSeams(): Record<PanelId, PanelSeams> {
+  return {
+    color: { ...EMPTY_SEAMS },
+    dynamics: { ...EMPTY_SEAMS },
+    tools: { ...EMPTY_SEAMS },
+  };
+}
+
+function seamsEqual(a: Record<PanelId, PanelSeams>, b: Record<PanelId, PanelSeams>): boolean {
+  const ids: PanelId[] = ['color', 'dynamics', 'tools'];
+  for (const id of ids) {
+    if (
+      a[id].top !== b[id].top ||
+      a[id].bottom !== b[id].bottom ||
+      a[id].left !== b[id].left ||
+      a[id].right !== b[id].right
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function rectsOverlap(a: PanelRect, b: PanelRect, gap = 0): boolean {
+  return (
+    a.x < b.x + b.w + gap &&
+    a.x + a.w + gap > b.x &&
+    a.y < b.y + b.h + gap &&
+    a.y + a.h + gap > b.y
+  );
+}
+
+function overlapArea(a: PanelRect, b: PanelRect, gap = 0): number {
+  const ox = Math.max(0, Math.min(a.x + a.w + gap, b.x + b.w) - Math.max(a.x, b.x - gap));
+  const oy = Math.max(0, Math.min(a.y + a.h + gap, b.y + b.h) - Math.max(a.y, b.y - gap));
+  return ox * oy;
+}
+
+function computeAllPanelSeams(
+  rects: Partial<Record<PanelId, PanelRect>>,
+  tol = 6
+): Record<PanelId, PanelSeams> {
+  const out = createEmptyAllSeams();
+  const ids = (Object.keys(rects) as PanelId[]).filter((id) => {
+    const r = rects[id];
+    return Boolean(r && r.w > 0 && r.h > 0);
+  });
+  for (let i = 0; i < ids.length; i++) {
+    for (let j = i + 1; j < ids.length; j++) {
+      const idA = ids[i];
+      const idB = ids[j];
+      const a = rects[idA]!;
+      const b = rects[idB]!;
+      const horizOverlap = Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x) > 4;
+      const vertOverlap = Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y) > 4;
+      if (horizOverlap && Math.abs(a.y + a.h - b.y) <= tol) {
+        out[idA].bottom = true;
+        out[idB].top = true;
+      } else if (horizOverlap && Math.abs(a.y - (b.y + b.h)) <= tol) {
+        out[idA].top = true;
+        out[idB].bottom = true;
+      }
+      if (vertOverlap && Math.abs(a.x + a.w - b.x) <= tol) {
+        out[idA].right = true;
+        out[idB].left = true;
+      } else if (vertOverlap && Math.abs(a.x - (b.x + b.w)) <= tol) {
+        out[idA].left = true;
+        out[idB].right = true;
+      }
+    }
+  }
+  return out;
+}
+
+type PairSide = 'right' | 'left' | 'bottom' | 'top';
+type PairAlign = 'start' | 'center' | 'end';
+type CoupledScaleSnapshot = {
+  partnerId: 'color' | 'dynamics';
+  side: PairSide;
+  align: PairAlign;
+  startPartnerScale: number;
+  startSelfNatW: number;
+  startSelfNatH: number;
+  startPartnerNatW: number;
+  startPartnerNatH: number;
+  groupLeft: number;
+  groupTop: number;
+  selfFloating: boolean;
+  partnerFloating: boolean;
+};
+
+function detectAttachedPairSide(
+  self: PanelRect,
+  partner: PanelRect,
+  tol = 8
+): { side: PairSide; align: PairAlign } | null {
+  const horizOverlap = Math.min(self.x + self.w, partner.x + partner.w) - Math.max(self.x, partner.x) > 4;
+  const vertOverlap = Math.min(self.y + self.h, partner.y + partner.h) - Math.max(self.y, partner.y) > 4;
+
+  const pickAlign = (s0: number, sLen: number, p0: number, pLen: number): PairAlign => {
+    const dStart = Math.abs(p0 - s0);
+    const dCenter = Math.abs(p0 + pLen * 0.5 - (s0 + sLen * 0.5));
+    const dEnd = Math.abs(p0 + pLen - (s0 + sLen));
+    if (dStart <= dCenter && dStart <= dEnd) return 'start';
+    if (dEnd <= dCenter) return 'end';
+    return 'center';
+  };
+
+  let bestSide: PairSide | null = null;
+  let bestGap = tol + 1;
+
+  if (vertOverlap) {
+    const gRight = Math.abs(self.x + self.w - partner.x);
+    if (gRight <= tol && gRight < bestGap) {
+      bestGap = gRight;
+      bestSide = 'right';
+    }
+    const gLeft = Math.abs(partner.x + partner.w - self.x);
+    if (gLeft <= tol && gLeft < bestGap) {
+      bestGap = gLeft;
+      bestSide = 'left';
+    }
+  }
+  if (horizOverlap) {
+    const gBot = Math.abs(self.y + self.h - partner.y);
+    if (gBot <= tol && gBot < bestGap) {
+      bestGap = gBot;
+      bestSide = 'bottom';
+    }
+    const gTop = Math.abs(partner.y + partner.h - self.y);
+    if (gTop <= tol && gTop < bestGap) {
+      bestGap = gTop;
+      bestSide = 'top';
+    }
+  }
+
+  if (!bestSide) return null;
+  const align =
+    bestSide === 'right' || bestSide === 'left'
+      ? pickAlign(self.y, self.h, partner.y, partner.h)
+      : pickAlign(self.x, self.w, partner.x, partner.w);
+  return { side: bestSide, align };
+}
+
+function resolveMultiPanelSnapAndAvoidOverlap(
+  rawX: number,
+  rawY: number,
+  w: number,
+  h: number,
+  obstacles: PanelRect[],
+  vpW: number,
+  vpH: number,
+  allowCrossAlign = true,
+  snapTargets?: PanelRect[],
+  prevPos?: { x: number; y: number }
+): { x: number; y: number } {
+  const maxX = Math.max(PANEL_MARGIN, vpW - w - PANEL_MARGIN);
+  const maxY = Math.max(PANEL_MARGIN, vpH - h - PANEL_MARGIN);
+  let x = clamp(rawX, PANEL_MARGIN, maxX);
+  let y = clamp(rawY, PANEL_MARGIN, maxY);
+
+  const validOthers = obstacles.filter((o) => o.w > 0 && o.h > 0);
+  if (validOthers.length === 0) {
+    return { x: Math.round(x), y: Math.round(y) };
+  }
+
+  const gap = PANEL_GAP;
+  const anyOverlap = (cx: number, cy: number) =>
+    validOthers.some((o) => rectsOverlap({ x: cx, y: cy, w, h }, o, gap - 0.5));
+  const totalOverlap = (cx: number, cy: number) =>
+    validOthers.reduce((acc, o) => acc + overlapArea({ x: cx, y: cy, w, h }, o, gap - 0.5), 0);
+
+  if (anyOverlap(x, y)) {
+    // 1. Try smooth axis-separated slides from the previous valid position first
+    //    so panels glide along obstacle edges instead of teleporting across corners.
+    if (prevPos) {
+      const px = clamp(prevPos.x, PANEL_MARGIN, maxX);
+      const py = clamp(prevPos.y, PANEL_MARGIN, maxY);
+      const slideXClean = !anyOverlap(x, py);
+      const slideYClean = !anyOverlap(px, y);
+      if (slideXClean && slideYClean) {
+        const dSlideX = Math.hypot(x - rawX, py - rawY);
+        const dSlideY = Math.hypot(px - rawX, y - rawY);
+        return dSlideX <= dSlideY
+          ? { x: Math.round(x), y: Math.round(py) }
+          : { x: Math.round(px), y: Math.round(y) };
+      }
+      if (slideXClean) return { x: Math.round(x), y: Math.round(py) };
+      if (slideYClean) return { x: Math.round(px), y: Math.round(y) };
+    }
+
+    const candidates: Array<{ x: number; y: number; dist: number; prevDist: number; overlap: number }> = [];
+    const pushCandidate = (tx: number, ty: number) => {
+      const cx = clamp(tx, PANEL_MARGIN, maxX);
+      const cy = clamp(ty, PANEL_MARGIN, maxY);
+      candidates.push({
+        x: cx,
+        y: cy,
+        dist: Math.hypot(cx - x, cy - y),
+        prevDist: prevPos ? Math.hypot(cx - prevPos.x, cy - prevPos.y) : 0,
+        overlap: totalOverlap(cx, cy),
+      });
+    };
+
+    for (const o of validOthers) {
+      pushCandidate(x, o.y - h - gap);
+      pushCandidate(x, o.y + o.h + gap);
+      pushCandidate(o.x - w - gap, y);
+      pushCandidate(o.x + o.w + gap, y);
+    }
+    if (validOthers.length > 1) {
+      const minX = Math.min(...validOthers.map((o) => o.x));
+      const maxOX = Math.max(...validOthers.map((o) => o.x + o.w));
+      const minY = Math.min(...validOthers.map((o) => o.y));
+      const maxOY = Math.max(...validOthers.map((o) => o.y + o.h));
+      pushCandidate(x, minY - h - gap);
+      pushCandidate(x, maxOY + gap);
+      pushCandidate(minX - w - gap, y);
+      pushCandidate(maxOX + gap, y);
+      for (const o of validOthers) {
+        pushCandidate(PANEL_MARGIN, o.y + o.h + gap);
+        pushCandidate(maxX, o.y + o.h + gap);
+        pushCandidate((vpW - w) * 0.5, o.y + o.h + gap);
+      }
+    }
+    // Also include previous valid position as a safe anti-flicker fallback
+    if (prevPos) {
+      pushCandidate(prevPos.x, prevPos.y);
+    }
+    const clean = candidates.filter((c) => c.overlap <= 0.1);
+    if (clean.length > 0) {
+      clean.sort((a, b) => a.dist + 0.35 * a.prevDist - (b.dist + 0.35 * b.prevDist));
+      x = clean[0].x;
+      y = clean[0].y;
+    } else {
+      candidates.sort((a, b) => a.overlap - b.overlap || a.prevDist - b.prevDist || a.dist - b.dist);
+      x = candidates[0].x;
+      y = candidates[0].y;
+    }
+  } else {
+    const validSnapTargets = (snapTargets ?? validOthers).filter((o) => o.w > 0 && o.h > 0);
+    if (validSnapTargets.length > 0) {
+      let bestXDist = SNAP_THRESHOLD + 1;
+      let bestXVal: number | null = null;
+      let snappedXOther: PanelRect | null = null;
+      let bestYDist = SNAP_THRESHOLD + 1;
+      let bestYVal: number | null = null;
+      let snappedYOther: PanelRect | null = null;
+
+      for (const o of validSnapTargets) {
+        const horizOverlap = x + w > o.x - SNAP_THRESHOLD && x < o.x + o.w + SNAP_THRESHOLD;
+        const vertOverlap = y + h > o.y - SNAP_THRESHOLD && y < o.y + o.h + SNAP_THRESHOLD;
+
+        if (horizOverlap) {
+          const targetTop = o.y - h - gap;
+          const dTop = Math.abs(y - targetTop);
+          if (targetTop >= PANEL_MARGIN && dTop <= SNAP_THRESHOLD && dTop < bestYDist) {
+            bestYDist = dTop;
+            bestYVal = targetTop;
+            snappedYOther = o;
+          }
+          const targetBot = o.y + o.h + gap;
+          const dBot = Math.abs(y - targetBot);
+          if (targetBot <= maxY && dBot <= SNAP_THRESHOLD && dBot < bestYDist) {
+            bestYDist = dBot;
+            bestYVal = targetBot;
+            snappedYOther = o;
+          }
+        }
+
+        if (vertOverlap) {
+          const targetLeft = o.x - w - gap;
+          const dLeft = Math.abs(x - targetLeft);
+          if (targetLeft >= PANEL_MARGIN && dLeft <= SNAP_THRESHOLD && dLeft < bestXDist) {
+            bestXDist = dLeft;
+            bestXVal = targetLeft;
+            snappedXOther = o;
+          }
+          const targetRight = o.x + o.w + gap;
+          const dRight = Math.abs(x - targetRight);
+          if (targetRight <= maxX && dRight <= SNAP_THRESHOLD && dRight < bestXDist) {
+            bestXDist = dRight;
+            bestXVal = targetRight;
+            snappedXOther = o;
+          }
+        }
+      }
+
+      if (bestYVal !== null && !anyOverlap(x, bestYVal)) {
+        y = bestYVal;
+      } else {
+        snappedYOther = null;
+      }
+      if (bestXVal !== null && !anyOverlap(bestXVal, y)) {
+        x = bestXVal;
+      } else {
+        snappedXOther = null;
+      }
+
+      if (allowCrossAlign) {
+        if (snappedYOther && !snappedXOther) {
+          const o = snappedYOther;
+          const alignX = [
+            { val: o.x, dist: Math.abs(x - o.x) },
+            { val: o.x + (o.w - w) * 0.5, dist: Math.abs(x - (o.x + (o.w - w) * 0.5)) },
+            { val: o.x + o.w - w, dist: Math.abs(x - (o.x + o.w - w)) },
+          ].sort((a, b) => a.dist - b.dist);
+          if (alignX[0].dist <= ALIGN_THRESHOLD) {
+            const cx = clamp(Math.round(alignX[0].val), PANEL_MARGIN, maxX);
+            if (!anyOverlap(cx, y)) x = cx;
+          }
+        } else if (snappedXOther && !snappedYOther) {
+          const o = snappedXOther;
+          const alignY = [
+            { val: o.y, dist: Math.abs(y - o.y) },
+            { val: o.y + (o.h - h) * 0.5, dist: Math.abs(y - (o.y + (o.h - h) * 0.5)) },
+            { val: o.y + o.h - h, dist: Math.abs(y - (o.y + o.h - h)) },
+          ].sort((a, b) => a.dist - b.dist);
+          if (alignY[0].dist <= ALIGN_THRESHOLD) {
+            const cy = clamp(Math.round(alignY[0].val), PANEL_MARGIN, maxY);
+            if (!anyOverlap(x, cy)) y = cy;
+          }
+        }
+      }
+    }
+  }
+
+  return { x: Math.round(x), y: Math.round(y) };
+}
+
+function renderPanelSeams(seams: PanelSeams, activeGlow: boolean) {
+  const cls = activeGlow
+    ? 'bg-[#60a5fa] shadow-[0_0_8px_rgba(96,165,250,0.95)]'
+    : 'bg-[#4584f3]/65 shadow-[0_0_6px_rgba(69,132,243,0.55)]';
+  return (
+    <>
+      {seams.top && (
+        <span aria-hidden="true" className={`pointer-events-none absolute inset-x-2 -top-[1px] h-[2px] rounded-full z-20 ${cls}`} />
+      )}
+      {seams.bottom && (
+        <span aria-hidden="true" className={`pointer-events-none absolute inset-x-2 -bottom-[1px] h-[2px] rounded-full z-20 ${cls}`} />
+      )}
+      {seams.left && (
+        <span aria-hidden="true" className={`pointer-events-none absolute inset-y-2 -left-[1px] w-[2px] rounded-full z-20 ${cls}`} />
+      )}
+      {seams.right && (
+        <span aria-hidden="true" className={`pointer-events-none absolute inset-y-2 -right-[1px] w-[2px] rounded-full z-20 ${cls}`} />
+      )}
+    </>
+  );
+}
 
 interface MiniGradientSliderProps {
   ariaLabel: string;
@@ -306,6 +675,8 @@ export interface PhoneStudioHudProps {
   onSaveToLibrary: () => void;
   savingState: 'idle' | 'saving' | 'saved';
   onOpenNewCanvas: () => void;
+  onOpenResizeCanvas?: () => void;
+  liveResizeActive?: boolean;
   onClearCanvas: () => void;
   onExportPng: () => void;
   onOpenShortcuts: () => void;
@@ -328,6 +699,7 @@ export interface PhoneStudioHudProps {
   onCopySelection: () => void;
   onClearSelection: () => void;
   isOnline: boolean;
+  onTopChromeInsetChange?: (heightPx: number) => void;
 }
 
 type OpenDropdown =
@@ -428,6 +800,8 @@ export const PhoneStudioHud: React.FC<PhoneStudioHudProps> = ({
   onSaveToLibrary,
   savingState,
   onOpenNewCanvas,
+  onOpenResizeCanvas,
+  liveResizeActive = false,
   onClearCanvas,
   onExportPng,
   onOpenShortcuts,
@@ -450,6 +824,7 @@ export const PhoneStudioHud: React.FC<PhoneStudioHudProps> = ({
   onCopySelection,
   onClearSelection,
   isOnline,
+  onTopChromeInsetChange,
 }) => {
   const hudRootRef = useRef<HTMLDivElement>(null);
   const lastShapeToolRef = useRef<ToolId>('lasso');
@@ -459,6 +834,269 @@ export const PhoneStudioHud: React.FC<PhoneStudioHudProps> = ({
     defaultTabForTool(tool, settings, animationMode)
   );
   const [colorCollapsed, setColorCollapsed] = useState(false);
+
+  // Movable, scalable & pinnable Color Panel state (persisted locally)
+  const [colorPinnedTop, setColorPinnedTop] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return true;
+    try {
+      const raw = window.localStorage.getItem('gouache_color_panel_pinned_top_v1');
+      if (raw === '0' || raw === 'false') return false;
+      if (raw === '1' || raw === 'true') return true;
+    } catch {}
+    return true;
+  });
+  const [colorScale, setColorScale] = useState<number>(() => {
+    if (typeof window === 'undefined') return 1;
+    try {
+      const raw = parseFloat(window.localStorage.getItem('gouache_color_panel_scale_v1') || '1');
+      if (Number.isFinite(raw)) return clamp(raw, 0.65, COLOR_PANEL_MAX_SCALE);
+    } catch {}
+    return 1;
+  });
+  const [colorPos, setColorPos] = useState<{ x: number; y: number } | null>(() => {
+    if (typeof window === 'undefined') return null;
+    try {
+      const raw = window.localStorage.getItem('gouache_color_panel_pos_v1');
+      if (!raw) return null;
+      const parsed = JSON.parse(raw) as { x?: unknown; y?: unknown };
+      if (
+        typeof parsed.x === 'number' &&
+        typeof parsed.y === 'number' &&
+        Number.isFinite(parsed.x) &&
+        Number.isFinite(parsed.y)
+      ) {
+        return { x: parsed.x, y: parsed.y };
+      }
+    } catch {}
+    return null;
+  });
+  const [colorDragging, setColorDragging] = useState(false);
+  const [colorScaling, setColorScaling] = useState(false);
+  const [colorNaturalSize, setColorNaturalSize] = useState<{ w: number; h: number }>({ w: 0, h: 0 });
+  const [hudSize, setHudSize] = useState<{ w: number; h: number }>(() => ({
+    w: typeof window !== 'undefined' ? window.innerWidth : 1280,
+    h: typeof window !== 'undefined' ? window.innerHeight : 720,
+  }));
+  const [magneticEnabled, setMagneticEnabled] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return true;
+    try {
+      const raw = window.localStorage.getItem('gouache_magnetic_panels_v1');
+      if (raw === '0' || raw === 'false') return false;
+      if (raw === '1' || raw === 'true') return true;
+    } catch {}
+    return true;
+  });
+  const magneticEnabledRef = useRef(magneticEnabled);
+  magneticEnabledRef.current = magneticEnabled;
+  const [groupScaling, setGroupScaling] = useState(false);
+  const [panelSeams, setPanelSeams] = useState<Record<PanelId, PanelSeams>>(() => createEmptyAllSeams());
+  const panelSeamsRef = useRef(panelSeams);
+  panelSeamsRef.current = panelSeams;
+  const colorPinnedTopRef = useRef(colorPinnedTop);
+  colorPinnedTopRef.current = colorPinnedTop;
+  const colorScaleRef = useRef(colorScale);
+  colorScaleRef.current = colorScale;
+  const colorPosRef = useRef(colorPos);
+  colorPosRef.current = colorPos;
+  const pinnedTopStackRef = useRef<HTMLDivElement>(null);
+  const leftCornerBarRef = useRef<HTMLDivElement>(null);
+  const rightCornerBarRef = useRef<HTMLDivElement>(null);
+  const collapseChipsRef = useRef<HTMLDivElement>(null);
+  const selectionBarRef = useRef<HTMLDivElement>(null);
+  const openDropdownSlotRef = useRef<HTMLDivElement>(null);
+  const colorOuterRef = useRef<HTMLDivElement>(null);
+  const colorInnerRef = useRef<HTMLDivElement>(null);
+  const colorDragRef = useRef<{
+    pointerId: number;
+    startClientX: number;
+    startClientY: number;
+    origX: number;
+    origY: number;
+    moved: boolean;
+    detachedFromPin: boolean;
+    curX: number;
+    curY: number;
+    pw: number;
+    ph: number;
+    ew: number;
+    eh: number;
+  } | null>(null);
+  const colorResizeRef = useRef<{
+    pointerId: number;
+    startClientX: number;
+    startClientY: number;
+    startScale: number;
+    curScale: number;
+    baseDiag: number;
+    coupled: CoupledScaleSnapshot | null;
+  } | null>(null);
+  const colorRafRef = useRef<number>(0);
+  const colorPendingPosRef = useRef<{ x: number; y: number } | null>(null);
+
+  // Movable, scalable & pinnable Tools Panel state (persisted locally)
+  const [toolsPinnedTop, setToolsPinnedTop] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return true;
+    try {
+      const raw = window.localStorage.getItem('gouache_tools_panel_pinned_top_v1');
+      if (raw === '0' || raw === 'false') return false;
+      if (raw === '1' || raw === 'true') return true;
+    } catch {}
+    return true;
+  });
+  const [toolsScale, setToolsScale] = useState<number>(() => {
+    if (typeof window === 'undefined') return 1;
+    try {
+      const raw = parseFloat(window.localStorage.getItem('gouache_tools_panel_scale_v1') || '1');
+      if (Number.isFinite(raw)) return clamp(raw, 0.65, 1.4);
+    } catch {}
+    return 1;
+  });
+  const [toolsPos, setToolsPos] = useState<{ x: number; y: number } | null>(() => {
+    if (typeof window === 'undefined') return null;
+    try {
+      const raw = window.localStorage.getItem('gouache_tools_panel_pos_v1');
+      if (!raw) return null;
+      const parsed = JSON.parse(raw) as { x?: unknown; y?: unknown };
+      if (
+        typeof parsed.x === 'number' &&
+        typeof parsed.y === 'number' &&
+        Number.isFinite(parsed.x) &&
+        Number.isFinite(parsed.y)
+      ) {
+        return { x: parsed.x, y: parsed.y };
+      }
+    } catch {}
+    return null;
+  });
+  const [toolsDragging, setToolsDragging] = useState(false);
+  const [toolsScaling, setToolsScaling] = useState(false);
+  const [toolsNaturalSize, setToolsNaturalSize] = useState<{ w: number; h: number }>({ w: 0, h: 0 });
+  const toolsPinnedTopRef = useRef(toolsPinnedTop);
+  toolsPinnedTopRef.current = toolsPinnedTop;
+  const toolsScaleRef = useRef(toolsScale);
+  toolsScaleRef.current = toolsScale;
+  const toolsPosRef = useRef(toolsPos);
+  toolsPosRef.current = toolsPos;
+  const toolsOuterRef = useRef<HTMLDivElement>(null);
+  const toolsInnerRef = useRef<HTMLDivElement>(null);
+  const toolsDragRef = useRef<{
+    pointerId: number;
+    startClientX: number;
+    startClientY: number;
+    origX: number;
+    origY: number;
+    moved: boolean;
+    detachedFromPin: boolean;
+    curX: number;
+    curY: number;
+    pw: number;
+    ph: number;
+    ew: number;
+    eh: number;
+  } | null>(null);
+  // Movable, scalable & pinnable Wet/Dry · Temp · Bristle · Stroke Dynamics Panel (separate magnetic section!)
+  const [dynamicsCollapsed, setDynamicsCollapsed] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return false;
+    try {
+      return window.localStorage.getItem('gouache_dynamics_panel_collapsed_v1') === '1';
+    } catch {}
+    return false;
+  });
+  const [dynamicsPinnedTop, setDynamicsPinnedTop] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return true;
+    try {
+      const raw = window.localStorage.getItem('gouache_dynamics_panel_pinned_top_v1');
+      if (raw === '0' || raw === 'false') return false;
+      if (raw === '1' || raw === 'true') return true;
+    } catch {}
+    return true;
+  });
+  const [dynamicsScale, setDynamicsScale] = useState<number>(() => {
+    if (typeof window === 'undefined') return 1;
+    try {
+      const raw = parseFloat(window.localStorage.getItem('gouache_dynamics_panel_scale_v1') || '1');
+      if (Number.isFinite(raw)) return clamp(raw, 0.65, DYNAMICS_PANEL_MAX_SCALE);
+    } catch {}
+    return 1;
+  });
+  const [dynamicsPos, setDynamicsPos] = useState<{ x: number; y: number } | null>(() => {
+    if (typeof window === 'undefined') return null;
+    try {
+      const raw = window.localStorage.getItem('gouache_dynamics_panel_pos_v1');
+      if (!raw) return null;
+      const parsed = JSON.parse(raw) as { x?: unknown; y?: unknown };
+      if (
+        typeof parsed.x === 'number' &&
+        typeof parsed.y === 'number' &&
+        Number.isFinite(parsed.x) &&
+        Number.isFinite(parsed.y)
+      ) {
+        return { x: parsed.x, y: parsed.y };
+      }
+    } catch {}
+    return null;
+  });
+  const [dynamicsDragging, setDynamicsDragging] = useState(false);
+  const [dynamicsScaling, setDynamicsScaling] = useState(false);
+  const [dynamicsNaturalSize, setDynamicsNaturalSize] = useState<{ w: number; h: number }>({ w: 0, h: 0 });
+  const dynamicsPinnedTopRef = useRef(dynamicsPinnedTop);
+  dynamicsPinnedTopRef.current = dynamicsPinnedTop;
+  const dynamicsScaleRef = useRef(dynamicsScale);
+  dynamicsScaleRef.current = dynamicsScale;
+  const dynamicsPosRef = useRef(dynamicsPos);
+  dynamicsPosRef.current = dynamicsPos;
+  const dynamicsOuterRef = useRef<HTMLDivElement>(null);
+  const dynamicsInnerRef = useRef<HTMLDivElement>(null);
+  const dynamicsDragRef = useRef<{
+    pointerId: number;
+    startClientX: number;
+    startClientY: number;
+    origX: number;
+    origY: number;
+    moved: boolean;
+    detachedFromPin: boolean;
+    curX: number;
+    curY: number;
+    pw: number;
+    ph: number;
+    ew: number;
+    eh: number;
+  } | null>(null);
+  const dynamicsResizeRef = useRef<{
+    pointerId: number;
+    startClientX: number;
+    startClientY: number;
+    startScale: number;
+    curScale: number;
+    baseDiag: number;
+    coupled: CoupledScaleSnapshot | null;
+  } | null>(null);
+  const dynamicsRafRef = useRef<number>(0);
+  const dynamicsPendingPosRef = useRef<{ x: number; y: number } | null>(null);
+
+  const [toolsLayout, setToolsLayout] = useState<ToolsLayout>(() => {
+    if (typeof window === 'undefined') return 'horizontal';
+    try {
+      const raw = window.localStorage.getItem('gouache_tools_panel_layout_v1');
+      if (raw === 'vertical') return 'vertical';
+    } catch {}
+    return 'horizontal';
+  });
+  const toolsLayoutRef = useRef<ToolsLayout>(toolsLayout);
+  toolsLayoutRef.current = toolsLayout;
+  const [toolsFlipHint, setToolsFlipHint] = useState<string | null>(null);
+
+  const toolsResizeRef = useRef<{
+    pointerId: number;
+    startClientX: number;
+    startClientY: number;
+    startScale: number;
+    curScale: number;
+    baseDiag: number;
+    lastFlipAt: number;
+  } | null>(null);
+  const toolsRafRef = useRef<number>(0);
+  const toolsPendingPosRef = useRef<{ x: number; y: number } | null>(null);
   const [colorPanelMode, setColorPanelMode] = useState<ColorPanelMode>(() => readStoredColorPanelMode());
   const [valueLock, setValueLock] = useState(false);
   const [lockedL, setLockedL] = useState<number>(() => rgbToLab(...fgColor)[0]);
@@ -729,6 +1367,2437 @@ export const PhoneStudioHud: React.FC<PhoneStudioHudProps> = ({
   const nextToggleLabel =
     nextToggleItem ? SHORT_LABELS[nextToggleItem.id] ?? nextToggleItem.label : currentlyShapeLike ? 'Brush' : 'Lasso';
 
+  const colorVisible = !transformActive && !colorCollapsed;
+  const dynamicsVisible = !transformActive && !dynamicsCollapsed;
+  const bothPinnedInRow2 = colorVisible && colorPinnedTop && dynamicsVisible && dynamicsPinnedTop;
+  const row2SideBySide = isLandscape && bothPinnedInRow2 && hudSize.w >= 476;
+  const row2InnerAvailW = Math.max(220, hudSize.w - 16 - PANEL_GAP);
+  const colorRow2BaseW = row2SideBySide
+    ? Math.min(
+        340,
+        Math.max(222, Math.min(row2InnerAvailW - 216, Math.floor(row2InnerAvailW * 0.54)))
+      )
+    : isLandscape
+    ? Math.min(340, Math.max(222, hudSize.w - 16))
+    : Math.min(368, Math.max(222, hudSize.w - 16));
+  const dynamicsRow2BaseW = row2SideBySide
+    ? Math.min(284, Math.max(216, row2InnerAvailW - colorRow2BaseW))
+    : isLandscape
+    ? Math.min(284, Math.max(216, hudSize.w - 16))
+    : Math.min(368, Math.max(216, hudSize.w - 16));
+
+  const getPanelRect = (id: PanelId): PanelRect | null => {
+    if (transformActive) return null;
+    if (id === 'color' && colorCollapsed) return null;
+    if (id === 'dynamics' && dynamicsCollapsed) return null;
+    const root = hudRootRef.current;
+    const el =
+      id === 'color'
+        ? colorOuterRef.current
+        : id === 'dynamics'
+        ? dynamicsOuterRef.current
+        : toolsOuterRef.current;
+    if (!root || !el) return null;
+    const pr = root.getBoundingClientRect();
+    const er = el.getBoundingClientRect();
+    if (er.width <= 0 || er.height <= 0) return null;
+    return {
+      x: er.left - pr.left,
+      y: er.top - pr.top,
+      w: er.width,
+      h: er.height,
+    };
+  };
+
+  const getSiblingRects = (self: PanelId, pinnedOnly = false): PanelRect[] => {
+    const out: PanelRect[] = [];
+    const ids: PanelId[] = ['color', 'dynamics', 'tools'];
+    for (const id of ids) {
+      if (id === self) continue;
+      if (pinnedOnly) {
+        if (id === 'color' && !colorPinnedTopRef.current) continue;
+        if (id === 'dynamics' && !dynamicsPinnedTopRef.current) continue;
+        if (id === 'tools' && !toolsPinnedTopRef.current) continue;
+      }
+      const r = getPanelRect(id);
+      if (r) out.push(r);
+    }
+    return out;
+  };
+
+  const getElementRect = (el: Element | null): PanelRect | null => {
+    const root = hudRootRef.current;
+    if (!root || !el) return null;
+    const pr = root.getBoundingClientRect();
+    const er = el.getBoundingClientRect();
+    if (er.width <= 0 || er.height <= 0) return null;
+    return {
+      x: er.left - pr.left,
+      y: er.top - pr.top,
+      w: er.width,
+      h: er.height,
+    };
+  };
+
+  const getHudObstacleRects = (): PanelRect[] => {
+    const out: PanelRect[] = [];
+    const bars: Array<Element | null> = [
+      leftCornerBarRef.current,
+      rightCornerBarRef.current,
+      collapseChipsRef.current,
+      selectionBarRef.current,
+      openDropdownSlotRef.current?.firstElementChild ?? null,
+    ];
+    for (const el of bars) {
+      const r = getElementRect(el);
+      if (r) out.push(r);
+    }
+    return out;
+  };
+
+  const getObstacleRects = (self: PanelId, pinnedOnly = false): PanelRect[] => [
+    ...getSiblingRects(self, pinnedOnly),
+    ...getHudObstacleRects(),
+  ];
+
+  const refreshMagneticSeams = (override?: { id: PanelId; rect: PanelRect }) => {
+    if (transformActive || !magneticEnabledRef.current) {
+      const empty = createEmptyAllSeams();
+      if (!seamsEqual(panelSeamsRef.current, empty)) {
+        panelSeamsRef.current = empty;
+        setPanelSeams(empty);
+      }
+      return;
+    }
+    const rects: Partial<Record<PanelId, PanelRect>> = {};
+    const ids: PanelId[] = ['color', 'dynamics', 'tools'];
+    for (const id of ids) {
+      const r = override && override.id === id ? override.rect : getPanelRect(id);
+      if (r) rects[id] = r;
+    }
+    const next = computeAllPanelSeams(rects, 6);
+    if (!seamsEqual(panelSeamsRef.current, next)) {
+      panelSeamsRef.current = next;
+      setPanelSeams(next);
+    }
+  };
+
+  const anyPanelDragging = colorDragging || dynamicsDragging || toolsDragging;
+
+  // Persist magnetic / pin / scale / layout preferences
+  useEffect(() => {
+    try {
+      window.localStorage.setItem('gouache_magnetic_panels_v1', magneticEnabled ? '1' : '0');
+    } catch {}
+    if (!magneticEnabled) {
+      const empty = createEmptyAllSeams();
+      panelSeamsRef.current = empty;
+      setPanelSeams(empty);
+      setGroupScaling(false);
+    } else {
+      requestAnimationFrame(() => refreshMagneticSeams());
+    }
+  }, [magneticEnabled]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem('gouache_color_panel_pinned_top_v1', colorPinnedTop ? '1' : '0');
+    } catch {}
+  }, [colorPinnedTop]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem('gouache_color_panel_scale_v1', String(Math.round(colorScale * 100) / 100));
+    } catch {}
+  }, [colorScale]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem('gouache_dynamics_panel_collapsed_v1', dynamicsCollapsed ? '1' : '0');
+    } catch {}
+  }, [dynamicsCollapsed]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem('gouache_dynamics_panel_pinned_top_v1', dynamicsPinnedTop ? '1' : '0');
+    } catch {}
+  }, [dynamicsPinnedTop]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem('gouache_dynamics_panel_scale_v1', String(Math.round(dynamicsScale * 100) / 100));
+    } catch {}
+  }, [dynamicsScale]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem('gouache_tools_panel_layout_v1', toolsLayout);
+    } catch {}
+  }, [toolsLayout]);
+
+  // Measure unscaled natural dimensions of the Color Panel
+  useEffect(() => {
+    const inner = colorInnerRef.current;
+    if (!inner || colorCollapsed || transformActive) return;
+    const measure = () => {
+      const w = Math.ceil(inner.offsetWidth);
+      const h = Math.ceil(inner.offsetHeight);
+      if (w > 0 && h > 0) {
+        setColorNaturalSize((prev) => (prev.w === w && prev.h === h ? prev : { w, h }));
+      }
+    };
+    measure();
+    if (typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(measure);
+    ro.observe(inner);
+    return () => ro.disconnect();
+  }, [colorCollapsed, transformActive, isLandscape, colorPanelMode, colorPinnedTop, row2SideBySide, hudSize.w]);
+
+  // Measure unscaled natural dimensions of the Dynamics Panel
+  useEffect(() => {
+    const inner = dynamicsInnerRef.current;
+    if (!inner || dynamicsCollapsed || transformActive) return;
+    const measure = () => {
+      const w = Math.ceil(inner.offsetWidth);
+      const h = Math.ceil(inner.offsetHeight);
+      if (w > 0 && h > 0) {
+        setDynamicsNaturalSize((prev) => (prev.w === w && prev.h === h ? prev : { w, h }));
+      }
+    };
+    measure();
+    if (typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(measure);
+    ro.observe(inner);
+    return () => ro.disconnect();
+  }, [dynamicsCollapsed, transformActive, isLandscape, dynamicsPinnedTop, row2SideBySide, hudSize.w]);
+
+  // Measure pinned top chrome stack so the canvas starts strictly below it (zero obstruction!)
+  useEffect(() => {
+    if (!onTopChromeInsetChange) return;
+    if (hudHidden) {
+      onTopChromeInsetChange(0);
+      return;
+    }
+    const stackEl = pinnedTopStackRef.current;
+    const rootEl = hudRootRef.current;
+    if (!stackEl || !rootEl) {
+      onTopChromeInsetChange(0);
+      return;
+    }
+    const report = () => {
+      if (!pinnedTopStackRef.current || !hudRootRef.current) return;
+      const rootRect = hudRootRef.current.getBoundingClientRect();
+      const stackRect = pinnedTopStackRef.current.getBoundingClientRect();
+      const inset = Math.max(0, Math.ceil(stackRect.bottom - rootRect.top) + 4);
+      onTopChromeInsetChange(inset);
+    };
+    report();
+    const rafId = requestAnimationFrame(report);
+    if (typeof ResizeObserver === 'undefined') {
+      return () => cancelAnimationFrame(rafId);
+    }
+    const ro = new ResizeObserver(report);
+    ro.observe(stackEl);
+    return () => {
+      cancelAnimationFrame(rafId);
+      ro.disconnect();
+    };
+  }, [
+    onTopChromeInsetChange,
+    hudHidden,
+    colorPinnedTop,
+    colorCollapsed,
+    colorScale,
+    dynamicsPinnedTop,
+    dynamicsCollapsed,
+    dynamicsScale,
+    row2SideBySide,
+    toolsPinnedTop,
+    toolsScale,
+    toolsLayout,
+    transformActive,
+    isLandscape,
+    colorPanelMode,
+    colorNaturalSize.h,
+    dynamicsNaturalSize.h,
+    toolsNaturalSize.h,
+  ]);
+
+  // Keep magnetic seams synced when any panel settles or changes layout
+  useEffect(() => {
+    const id = requestAnimationFrame(() => refreshMagneticSeams());
+    return () => cancelAnimationFrame(id);
+  }, [
+    colorPinnedTop,
+    dynamicsPinnedTop,
+    toolsPinnedTop,
+    row2SideBySide,
+    colorCollapsed,
+    dynamicsCollapsed,
+    colorPos,
+    dynamicsPos,
+    toolsPos,
+    colorScale,
+    dynamicsScale,
+    toolsScale,
+    toolsLayout,
+    colorNaturalSize.w,
+    colorNaturalSize.h,
+    dynamicsNaturalSize.w,
+    dynamicsNaturalSize.h,
+    toolsNaturalSize.w,
+    toolsNaturalSize.h,
+    hudSize.w,
+    hudSize.h,
+    transformActive,
+    hudHidden,
+  ]);
+
+  const computeSafePanelScale = (
+    desired: number,
+    natW: number,
+    natH: number,
+    vpW: number,
+    vpH: number,
+    isPinned: boolean,
+    maxAvailW?: number,
+    maxScale = COLOR_PANEL_MAX_SCALE
+  ) => {
+    const padX = 12;
+    const padY = 12;
+    const availW = maxAvailW !== undefined && maxAvailW > 0 ? maxAvailW : vpW - padX;
+    const maxW = natW > 0 && availW > 0 ? availW / natW : maxScale;
+    const maxH = natH > 0 && vpH > 0 ? (isPinned ? vpH * 0.5 : vpH - padY) / natH : maxScale;
+    const hardMax = clamp(Math.floor(Math.min(maxScale, maxW, maxH) * 100) / 100, 0.45, maxScale);
+    const minScale = Math.min(0.65, hardMax);
+    return {
+      max: hardMax,
+      effective: clamp(desired, minScale, hardMax),
+    };
+  };
+
+  useEffect(() => {
+    const updateHudSize = () => {
+      const root = hudRootRef.current;
+      const w = root ? Math.floor(root.clientWidth) : window.innerWidth;
+      const h = root ? Math.floor(root.clientHeight) : window.innerHeight;
+      if (w > 0 && h > 0) {
+        setHudSize((prev) => (prev.w === w && prev.h === h ? prev : { w, h }));
+      }
+    };
+    updateHudSize();
+    const ro =
+      typeof ResizeObserver !== 'undefined' && hudRootRef.current
+        ? new ResizeObserver(updateHudSize)
+        : null;
+    if (ro && hudRootRef.current) ro.observe(hudRootRef.current);
+    window.addEventListener('resize', updateHudSize);
+    window.addEventListener('orientationchange', updateHudSize);
+    return () => {
+      ro?.disconnect();
+      window.removeEventListener('resize', updateHudSize);
+      window.removeEventListener('orientationchange', updateHudSize);
+    };
+  }, [hudHidden]);
+
+  // Strict DAG clamp order on viewport resize: Color yields only to pinned siblings; Dynamics yields to Color + pinned Tools; Tools yields to Color + Dynamics.
+  const anyPanelActive = colorDragging || dynamicsDragging || toolsDragging || colorScaling || dynamicsScaling || toolsScaling;
+
+  useEffect(() => {
+    if (colorPinnedTop || !colorPos || colorCollapsed || transformActive || anyPanelActive) return;
+    const clampCurrent = () => {
+      const root = hudRootRef.current;
+      const outer = colorOuterRef.current;
+      if (!root || !outer) return;
+      const pr = root.getBoundingClientRect();
+      const er = outer.getBoundingClientRect();
+      const obstacles = getObstacleRects('color', true);
+      setColorPos((prev) => {
+        if (!prev) return prev;
+        const maxX = Math.max(PANEL_MARGIN, pr.width - er.width - PANEL_MARGIN);
+        const maxY = Math.max(PANEL_MARGIN, pr.height - er.height - PANEL_MARGIN);
+        let nx = clamp(prev.x, PANEL_MARGIN, maxX);
+        let ny = clamp(prev.y, PANEL_MARGIN, maxY);
+        if (obstacles.some((s) => rectsOverlap({ x: nx, y: ny, w: er.width, h: er.height }, s, PANEL_GAP - 0.5))) {
+          const res = resolveMultiPanelSnapAndAvoidOverlap(prev.x, prev.y, er.width, er.height, obstacles, pr.width, pr.height, false, [], prev);
+          nx = res.x;
+          ny = res.y;
+        }
+        return nx === prev.x && ny === prev.y ? prev : { x: nx, y: ny };
+      });
+    };
+    const raf = requestAnimationFrame(clampCurrent);
+    window.addEventListener('resize', clampCurrent);
+    return () => {
+      cancelAnimationFrame(raf);
+      window.removeEventListener('resize', clampCurrent);
+    };
+  }, [colorPinnedTop, colorCollapsed, transformActive, anyPanelActive, colorScale, colorNaturalSize.w, colorNaturalSize.h, hudSize.w, hudSize.h, colorPos === null, dynamicsPinnedTop, toolsPinnedTop, dynamicsScale, toolsScale, openDropdown, hasSelection, dynamicsCollapsed]);
+
+  useEffect(() => {
+    if (dynamicsPinnedTop || !dynamicsPos || dynamicsCollapsed || transformActive || anyPanelActive) return;
+    const clampCurrent = () => {
+      const root = hudRootRef.current;
+      const outer = dynamicsOuterRef.current;
+      if (!root || !outer) return;
+      const pr = root.getBoundingClientRect();
+      const er = outer.getBoundingClientRect();
+      const obstacles: PanelRect[] = [...getHudObstacleRects()];
+      const cRect = getPanelRect('color');
+      if (cRect) obstacles.push(cRect);
+      if (toolsPinnedTop) {
+        const tRect = getPanelRect('tools');
+        if (tRect) obstacles.push(tRect);
+      }
+      setDynamicsPos((prev) => {
+        if (!prev) return prev;
+        const maxX = Math.max(PANEL_MARGIN, pr.width - er.width - PANEL_MARGIN);
+        const maxY = Math.max(PANEL_MARGIN, pr.height - er.height - PANEL_MARGIN);
+        let nx = clamp(prev.x, PANEL_MARGIN, maxX);
+        let ny = clamp(prev.y, PANEL_MARGIN, maxY);
+        if (obstacles.some((s) => rectsOverlap({ x: nx, y: ny, w: er.width, h: er.height }, s, PANEL_GAP - 0.5))) {
+          const res = resolveMultiPanelSnapAndAvoidOverlap(prev.x, prev.y, er.width, er.height, obstacles, pr.width, pr.height, false, [], prev);
+          nx = res.x;
+          ny = res.y;
+        }
+        return nx === prev.x && ny === prev.y ? prev : { x: nx, y: ny };
+      });
+    };
+    const raf = requestAnimationFrame(clampCurrent);
+    window.addEventListener('resize', clampCurrent);
+    return () => {
+      cancelAnimationFrame(raf);
+      window.removeEventListener('resize', clampCurrent);
+    };
+  }, [dynamicsPinnedTop, dynamicsCollapsed, transformActive, anyPanelActive, dynamicsScale, dynamicsNaturalSize.w, dynamicsNaturalSize.h, hudSize.w, hudSize.h, dynamicsPos === null, colorPinnedTop, colorCollapsed, colorPos, colorScale, toolsPinnedTop, toolsScale, openDropdown, hasSelection]);
+
+  const startColorPanelDrag = (e: React.PointerEvent<HTMLElement>) => {
+    if (e.button !== 0 && e.pointerType === 'mouse') return;
+    const root = hudRootRef.current;
+    const outer = colorOuterRef.current;
+    if (!root || !outer) return;
+    e.preventDefault();
+    e.stopPropagation();
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {}
+    const pr = root.getBoundingClientRect();
+    const er = outer.getBoundingClientRect();
+    const curX = er.left - pr.left;
+    const curY = er.top - pr.top;
+    colorDragRef.current = {
+      pointerId: e.pointerId,
+      startClientX: e.clientX,
+      startClientY: e.clientY,
+      origX: curX,
+      origY: curY,
+      moved: false,
+      detachedFromPin: colorPinnedTopRef.current,
+      curX,
+      curY,
+      pw: pr.width,
+      ph: pr.height,
+      ew: er.width,
+      eh: er.height,
+    };
+    setColorDragging(true);
+  };
+
+  const moveColorPanelDrag = (e: PointerEvent | React.PointerEvent<HTMLElement>) => {
+    const d = colorDragRef.current;
+    if (!d || d.pointerId !== e.pointerId) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const dx = e.clientX - d.startClientX;
+    const dy = e.clientY - d.startClientY;
+    if (!d.moved && Math.hypot(dx, dy) < 5) return;
+    d.moved = true;
+    const root = hudRootRef.current;
+    const outer = colorOuterRef.current;
+    const livePw = root ? root.clientWidth : d.pw;
+    const livePh = root ? root.clientHeight : d.ph;
+    const liveEr = outer ? outer.getBoundingClientRect() : null;
+    const ew = liveEr && liveEr.width > 0 ? liveEr.width : d.ew;
+    const eh = liveEr && liveEr.height > 0 ? liveEr.height : d.eh;
+    const siblings = getSiblingRects('color');
+    const obstacles = [...siblings, ...getHudObstacleRects()];
+    const resolved = resolveMultiPanelSnapAndAvoidOverlap(
+      d.origX + dx,
+      d.origY + dy,
+      ew,
+      eh,
+      obstacles,
+      livePw,
+      livePh,
+      magneticEnabledRef.current,
+      magneticEnabledRef.current ? siblings : [],
+      { x: d.curX, y: d.curY }
+    );
+    d.curX = resolved.x;
+    d.curY = resolved.y;
+    colorPosRef.current = { x: resolved.x, y: resolved.y };
+    refreshMagneticSeams({ id: 'color', rect: { x: resolved.x, y: resolved.y, w: ew, h: eh } });
+    if (d.detachedFromPin && colorPinnedTopRef.current) {
+      d.detachedFromPin = false;
+      setColorPos({ x: resolved.x, y: resolved.y });
+      setColorPinnedTop(false);
+    }
+    colorPendingPosRef.current = { x: resolved.x, y: resolved.y };
+    if (!colorRafRef.current) {
+      colorRafRef.current = requestAnimationFrame(() => {
+        colorRafRef.current = 0;
+        const next = colorPendingPosRef.current;
+        if (next && colorOuterRef.current && !colorPinnedTopRef.current) {
+          colorOuterRef.current.style.transform = `translate3d(${next.x}px, ${next.y}px, 0)`;
+        }
+      });
+    }
+  };
+
+  const endColorPanelDrag = (e: PointerEvent | React.PointerEvent<HTMLElement>) => {
+    const d = colorDragRef.current;
+    if (!d || d.pointerId !== e.pointerId) return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (colorRafRef.current) {
+      cancelAnimationFrame(colorRafRef.current);
+      colorRafRef.current = 0;
+    }
+    const finalPos = { x: d.curX, y: d.curY };
+    const didMove = d.moved;
+    colorDragRef.current = null;
+    setColorDragging(false);
+    if (didMove) {
+      setColorPos(finalPos);
+      colorPosRef.current = finalPos;
+      try {
+        window.localStorage.setItem('gouache_color_panel_pos_v1', JSON.stringify(finalPos));
+      } catch {}
+      requestAnimationFrame(() => refreshMagneticSeams());
+    }
+  };
+
+  const captureCoupledScale = (selfId: 'color' | 'dynamics'): CoupledScaleSnapshot | null => {
+    if (!magneticEnabledRef.current) return null;
+    const partnerId: 'color' | 'dynamics' = selfId === 'color' ? 'dynamics' : 'color';
+    const selfRect = getPanelRect(selfId);
+    const partnerRect = getPanelRect(partnerId);
+    if (!selfRect || !partnerRect) return null;
+    const attached = detectAttachedPairSide(selfRect, partnerRect, 8);
+    if (!attached) return null;
+    const selfInner = selfId === 'color' ? colorInnerRef.current : dynamicsInnerRef.current;
+    const partnerInner = partnerId === 'color' ? colorInnerRef.current : dynamicsInnerRef.current;
+    const selfNatFallback = selfId === 'color' ? colorNaturalSize : dynamicsNaturalSize;
+    const partnerNatFallback = partnerId === 'color' ? colorNaturalSize : dynamicsNaturalSize;
+    return {
+      partnerId,
+      side: attached.side,
+      align: attached.align,
+      startPartnerScale: partnerId === 'color' ? colorScaleRef.current : dynamicsScaleRef.current,
+      startSelfNatW: (selfInner ? selfInner.offsetWidth : 0) || selfNatFallback.w,
+      startSelfNatH: (selfInner ? selfInner.offsetHeight : 0) || selfNatFallback.h,
+      startPartnerNatW: (partnerInner ? partnerInner.offsetWidth : 0) || partnerNatFallback.w,
+      startPartnerNatH: (partnerInner ? partnerInner.offsetHeight : 0) || partnerNatFallback.h,
+      groupLeft: Math.min(selfRect.x, partnerRect.x),
+      groupTop: Math.min(selfRect.y, partnerRect.y),
+      selfFloating: selfId === 'color' ? !colorPinnedTopRef.current : !dynamicsPinnedTopRef.current,
+      partnerFloating: partnerId === 'color' ? !colorPinnedTopRef.current : !dynamicsPinnedTopRef.current,
+    };
+  };
+
+  const applyCoupledScale = (
+    selfId: 'color' | 'dynamics',
+    startSelfScale: number,
+    coupled: CoupledScaleSnapshot,
+    rawSelfScale: number
+  ): number | null => {
+    const root = hudRootRef.current;
+    const vpW = root ? root.clientWidth : hudSize.w;
+    const vpH = root ? root.clientHeight : hudSize.h;
+    const {
+      partnerId,
+      side,
+      align,
+      startPartnerScale,
+      startSelfNatW,
+      startSelfNatH,
+      startPartnerNatW,
+      startPartnerNatH,
+      groupLeft,
+      groupTop,
+      selfFloating,
+      partnerFloating,
+    } = coupled;
+    if (startSelfNatW <= 0 || startSelfNatH <= 0 || startPartnerNatW <= 0 || startPartnerNatH <= 0) {
+      return null;
+    }
+    const isHoriz = side === 'left' || side === 'right';
+    const anyPinned = !selfFloating || !partnerFloating;
+    const availW = Math.max(200, vpW - PANEL_MARGIN * 2);
+    const selfMaxScale = selfId === 'color' ? COLOR_PANEL_MAX_SCALE : DYNAMICS_PANEL_MAX_SCALE;
+    const partMaxScale = partnerId === 'color' ? COLOR_PANEL_MAX_SCALE : DYNAMICS_PANEL_MAX_SCALE;
+    const availH = Math.max(120, anyPinned ? vpH * 0.5 : vpH - PANEL_MARGIN * 2);
+
+    const selfW0 = startSelfNatW * startSelfScale;
+    const selfH0 = startSelfNatH * startSelfScale;
+    const partW0 = startPartnerNatW * startPartnerScale;
+    const partH0 = startPartnerNatH * startPartnerScale;
+
+    let maxK = Math.min(selfMaxScale / Math.max(0.45, startSelfScale), partMaxScale / Math.max(0.45, startPartnerScale));
+    if (isHoriz) {
+      maxK = Math.min(
+        maxK,
+        (availW - PANEL_GAP) / Math.max(1, selfW0 + partW0),
+        availH / Math.max(1, Math.max(selfH0, partH0))
+      );
+    } else {
+      maxK = Math.min(
+        maxK,
+        availW / Math.max(1, Math.max(selfW0, partW0)),
+        (availH - PANEL_GAP) / Math.max(1, selfH0 + partH0)
+      );
+    }
+    const hardMinK = Math.max(0.45 / Math.max(0.45, startSelfScale), 0.45 / Math.max(0.45, startPartnerScale));
+    const softMinK = Math.max(0.65 / Math.max(0.45, startSelfScale), 0.65 / Math.max(0.45, startPartnerScale));
+    const minK = Math.min(softMinK, Math.max(hardMinK, maxK));
+    const safeMaxK = Math.max(minK, maxK);
+    const desiredK = rawSelfScale / Math.max(0.45, startSelfScale);
+    const k = clamp(desiredK, minK, safeMaxK);
+
+    const nextSelfScale = clamp(Math.round(startSelfScale * k * 100) / 100, 0.45, selfMaxScale);
+    const nextPartScale = clamp(Math.round(startPartnerScale * k * 100) / 100, 0.45, partMaxScale);
+    const sw = Math.round(startSelfNatW * nextSelfScale);
+    const sh = Math.round(startSelfNatH * nextSelfScale);
+    const pw = Math.round(startPartnerNatW * nextPartScale);
+    const ph = Math.round(startPartnerNatH * nextPartScale);
+
+    const setScaleById = (id: 'color' | 'dynamics', val: number) => {
+      if (id === 'color') {
+        colorScaleRef.current = val;
+        setColorScale(val);
+      } else {
+        dynamicsScaleRef.current = val;
+        setDynamicsScale(val);
+      }
+    };
+    const setPosById = (id: 'color' | 'dynamics', pos: { x: number; y: number }) => {
+      if (id === 'color') {
+        colorPosRef.current = pos;
+        setColorPos(pos);
+        if (colorOuterRef.current) {
+          colorOuterRef.current.style.transform = `translate3d(${pos.x}px, ${pos.y}px, 0)`;
+        }
+      } else {
+        dynamicsPosRef.current = pos;
+        setDynamicsPos(pos);
+        if (dynamicsOuterRef.current) {
+          dynamicsOuterRef.current.style.transform = `translate3d(${pos.x}px, ${pos.y}px, 0)`;
+        }
+      }
+    };
+
+    const alignOffset = (outerLen: number, innerLen: number): number => {
+      if (align === 'end') return Math.max(0, outerLen - innerLen);
+      if (align === 'center') return Math.round(Math.max(0, outerLen - innerLen) * 0.5);
+      return 0;
+    };
+
+    if (selfFloating && partnerFloating) {
+      const groupW = isHoriz ? sw + PANEL_GAP + pw : Math.max(sw, pw);
+      const groupH = isHoriz ? Math.max(sh, ph) : sh + PANEL_GAP + ph;
+      let gLeft = clamp(groupLeft, PANEL_MARGIN, Math.max(PANEL_MARGIN, vpW - groupW - PANEL_MARGIN));
+      let gTop = clamp(groupTop, PANEL_MARGIN, Math.max(PANEL_MARGIN, vpH - groupH - PANEL_MARGIN));
+
+      // Keep clear of Tools panel and all HUD bars/open dropdowns when scaling up
+      const toolsRect = getPanelRect('tools');
+      const groupObstacles: PanelRect[] = [...getHudObstacleRects()];
+      if (toolsRect) groupObstacles.push(toolsRect);
+      if (groupObstacles.length > 0) {
+        const groupRect = { x: gLeft, y: gTop, w: groupW, h: groupH };
+        if (groupObstacles.some((o) => rectsOverlap(groupRect, o, PANEL_GAP - 0.5))) {
+          const moved = resolveMultiPanelSnapAndAvoidOverlap(gLeft, gTop, groupW, groupH, groupObstacles, vpW, vpH, false, []);
+          if (groupObstacles.some((o) => rectsOverlap({ x: moved.x, y: moved.y, w: groupW, h: groupH }, o, PANEL_GAP - 0.5))) {
+            const curSelf = selfId === 'color' ? colorScaleRef.current : dynamicsScaleRef.current;
+            if (nextSelfScale > curSelf) return curSelf;
+          } else {
+            gLeft = moved.x;
+            gTop = moved.y;
+          }
+        }
+      }
+
+      let sx = gLeft;
+      let sy = gTop;
+      let px = gLeft;
+      let py = gTop;
+      if (side === 'right') {
+        sx = gLeft;
+        px = gLeft + sw + PANEL_GAP;
+        sy = gTop + alignOffset(groupH, sh);
+        py = gTop + alignOffset(groupH, ph);
+      } else if (side === 'left') {
+        px = gLeft;
+        sx = gLeft + pw + PANEL_GAP;
+        sy = gTop + alignOffset(groupH, sh);
+        py = gTop + alignOffset(groupH, ph);
+      } else if (side === 'bottom') {
+        sy = gTop;
+        py = gTop + sh + PANEL_GAP;
+        sx = gLeft + alignOffset(groupW, sw);
+        px = gLeft + alignOffset(groupW, pw);
+      } else {
+        py = gTop;
+        sy = gTop + ph + PANEL_GAP;
+        sx = gLeft + alignOffset(groupW, sw);
+        px = gLeft + alignOffset(groupW, pw);
+      }
+
+      setScaleById(selfId, nextSelfScale);
+      setScaleById(partnerId, nextPartScale);
+      setPosById(selfId, { x: Math.round(sx), y: Math.round(sy) });
+      setPosById(partnerId, { x: Math.round(px), y: Math.round(py) });
+      const nextRects: Partial<Record<PanelId, PanelRect>> = {
+        [selfId]: { x: Math.round(sx), y: Math.round(sy), w: sw, h: sh },
+        [partnerId]: { x: Math.round(px), y: Math.round(py), w: pw, h: ph },
+      };
+      if (toolsRect) nextRects.tools = toolsRect;
+      const nextSeams = computeAllPanelSeams(nextRects, 6);
+      if (!seamsEqual(panelSeamsRef.current, nextSeams)) {
+        panelSeamsRef.current = nextSeams;
+        setPanelSeams(nextSeams);
+      }
+      return nextSelfScale;
+    }
+
+    // Both pinned on Row 2 OR one pinned + one floating: scale both proportionally
+    setScaleById(selfId, nextSelfScale);
+    setScaleById(partnerId, nextPartScale);
+    if (selfFloating !== partnerFloating) {
+      const floatingId = selfFloating ? selfId : partnerId;
+      const pinnedId = selfFloating ? partnerId : selfId;
+      const pinnedRect = getPanelRect(pinnedId);
+      const fw = selfFloating ? sw : pw;
+      const fh = selfFloating ? sh : ph;
+      const floatPos = floatingId === 'color' ? colorPosRef.current : dynamicsPosRef.current;
+      if (pinnedRect && floatPos) {
+        const mixedObstacles: PanelRect[] = [pinnedRect, ...getHudObstacleRects()];
+        const tRect = getPanelRect('tools');
+        if (tRect) mixedObstacles.push(tRect);
+        const res = resolveMultiPanelSnapAndAvoidOverlap(
+          floatPos.x,
+          floatPos.y,
+          fw,
+          fh,
+          mixedObstacles,
+          vpW,
+          vpH,
+          false,
+          []
+        );
+        setPosById(floatingId, { x: res.x, y: res.y });
+      }
+    }
+    requestAnimationFrame(() => refreshMagneticSeams());
+    return nextSelfScale;
+  };
+
+  const resetColorOrCoupledScale = (selfId: 'color' | 'dynamics') => {
+    const coupled = captureCoupledScale(selfId);
+    if (!coupled) {
+      if (selfId === 'color') setColorScale(1);
+      else setDynamicsScale(1);
+      return;
+    }
+    const startScale = selfId === 'color' ? colorScaleRef.current : dynamicsScaleRef.current;
+    applyCoupledScale(selfId, startScale, { ...coupled, startPartnerScale: startScale }, 1);
+    requestAnimationFrame(() => refreshMagneticSeams());
+  };
+
+  const startColorPanelScale = (e: React.PointerEvent<HTMLElement>) => {
+    if (e.button !== 0 && e.pointerType === 'mouse') return;
+    const outer = colorOuterRef.current;
+    if (!outer) return;
+    e.preventDefault();
+    e.stopPropagation();
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {}
+    const rect = outer.getBoundingClientRect();
+    const baseDiag = Math.max(140, Math.hypot(rect.width, rect.height) / Math.max(0.5, colorScaleRef.current));
+    const coupled = captureCoupledScale('color');
+    colorResizeRef.current = {
+      pointerId: e.pointerId,
+      startClientX: e.clientX,
+      startClientY: e.clientY,
+      startScale: colorScaleRef.current,
+      curScale: colorScaleRef.current,
+      baseDiag,
+      coupled,
+    };
+    setColorScaling(true);
+    if (coupled) setGroupScaling(true);
+  };
+
+  const moveColorPanelScale = (e: React.PointerEvent<HTMLElement>) => {
+    const r = colorResizeRef.current;
+    if (!r || r.pointerId !== e.pointerId) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const delta = (e.clientX - r.startClientX) * 0.72 + (e.clientY - r.startClientY) * 0.72;
+    const rawScale = r.startScale + delta / r.baseDiag;
+    if (r.coupled) {
+      const next = applyCoupledScale('color', r.startScale, r.coupled, rawScale);
+      if (next !== null) r.curScale = next;
+      return;
+    }
+    const root = hudRootRef.current;
+    const inner = colorInnerRef.current;
+    const vpW = root ? root.clientWidth : hudSize.w;
+    const vpH = root ? root.clientHeight : hudSize.h;
+    const natW = inner ? inner.offsetWidth : colorNaturalSize.w;
+    const natH = inner ? inner.offsetHeight : colorNaturalSize.h;
+    const nextScale = computeSafePanelScale(
+      Math.round(rawScale * 100) / 100,
+      natW,
+      natH,
+      vpW,
+      vpH,
+      colorPinnedTopRef.current
+    ).effective;
+    if (nextScale !== r.curScale) {
+      if (!colorPinnedTopRef.current && colorPosRef.current && natW > 0 && natH > 0) {
+        const sw = Math.round(natW * nextScale);
+        const sh = Math.round(natH * nextScale);
+        const obstacles = getObstacleRects('color');
+        const resolved = resolveMultiPanelSnapAndAvoidOverlap(
+          colorPosRef.current.x,
+          colorPosRef.current.y,
+          sw,
+          sh,
+          obstacles,
+          vpW,
+          vpH,
+          false,
+          [],
+          colorPosRef.current
+        );
+        if (
+          nextScale > r.curScale &&
+          obstacles.some((s) => rectsOverlap({ x: resolved.x, y: resolved.y, w: sw, h: sh }, s, PANEL_GAP - 0.5))
+        ) {
+          return;
+        }
+        r.curScale = nextScale;
+        colorScaleRef.current = nextScale;
+        setColorScale(nextScale);
+        if (resolved.x !== colorPosRef.current.x || resolved.y !== colorPosRef.current.y) {
+          const nextPos = { x: resolved.x, y: resolved.y };
+          colorPosRef.current = nextPos;
+          setColorPos(nextPos);
+          if (colorOuterRef.current) {
+            colorOuterRef.current.style.transform = `translate3d(${nextPos.x}px, ${nextPos.y}px, 0)`;
+          }
+        }
+        refreshMagneticSeams({ id: 'color', rect: { x: resolved.x, y: resolved.y, w: sw, h: sh } });
+        return;
+      }
+      r.curScale = nextScale;
+      colorScaleRef.current = nextScale;
+      setColorScale(nextScale);
+    }
+  };
+
+  const endColorPanelScale = (e: React.PointerEvent<HTMLElement>) => {
+    const r = colorResizeRef.current;
+    if (!r || r.pointerId !== e.pointerId) return;
+    e.preventDefault();
+    e.stopPropagation();
+    try {
+      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      }
+    } catch {}
+    const wasCoupled = Boolean(r.coupled);
+    colorResizeRef.current = null;
+    setColorScaling(false);
+    setGroupScaling(false);
+    if (wasCoupled) {
+      try {
+        if (colorPosRef.current) {
+          window.localStorage.setItem('gouache_color_panel_pos_v1', JSON.stringify(colorPosRef.current));
+        }
+        if (dynamicsPosRef.current) {
+          window.localStorage.setItem('gouache_dynamics_panel_pos_v1', JSON.stringify(dynamicsPosRef.current));
+        }
+      } catch {}
+    }
+    requestAnimationFrame(() => refreshMagneticSeams());
+  };
+
+  const toggleColorPinTop = () => {
+    setColorPinnedTop((prev) => {
+      const next = !prev;
+      if (!next && hudRootRef.current && colorOuterRef.current) {
+        const pr = hudRootRef.current.getBoundingClientRect();
+        const er = colorOuterRef.current.getBoundingClientRect();
+        const obstacles = getObstacleRects('color');
+        const basePos = colorPosRef.current ?? {
+          x: Math.round((pr.width - er.width) * 0.5),
+          y: Math.round(er.top - pr.top + 8),
+        };
+        const resolved = resolveMultiPanelSnapAndAvoidOverlap(
+          basePos.x,
+          Math.max(PANEL_MARGIN, basePos.y),
+          er.width,
+          er.height,
+          obstacles,
+          pr.width,
+          pr.height,
+          false,
+          []
+        );
+        const seeded = { x: resolved.x, y: resolved.y };
+        setColorPos(seeded);
+        colorPosRef.current = seeded;
+      }
+      return next;
+    });
+  };
+
+  // --- Separate Dynamics Panel (Wet/Dry · Temp · Bristle · Stroke) handlers ---
+  const startDynamicsPanelDrag = (e: React.PointerEvent<HTMLElement>) => {
+    if (e.button !== 0 && e.pointerType === 'mouse') return;
+    const root = hudRootRef.current;
+    const outer = dynamicsOuterRef.current;
+    if (!root || !outer) return;
+    e.preventDefault();
+    e.stopPropagation();
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {}
+    const pr = root.getBoundingClientRect();
+    const er = outer.getBoundingClientRect();
+    const curX = er.left - pr.left;
+    const curY = er.top - pr.top;
+    dynamicsDragRef.current = {
+      pointerId: e.pointerId,
+      startClientX: e.clientX,
+      startClientY: e.clientY,
+      origX: curX,
+      origY: curY,
+      moved: false,
+      detachedFromPin: dynamicsPinnedTopRef.current,
+      curX,
+      curY,
+      pw: pr.width,
+      ph: pr.height,
+      ew: er.width,
+      eh: er.height,
+    };
+    setDynamicsDragging(true);
+  };
+
+  const moveDynamicsPanelDrag = (e: PointerEvent | React.PointerEvent<HTMLElement>) => {
+    const d = dynamicsDragRef.current;
+    if (!d || d.pointerId !== e.pointerId) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const dx = e.clientX - d.startClientX;
+    const dy = e.clientY - d.startClientY;
+    if (!d.moved && Math.hypot(dx, dy) < 5) return;
+    d.moved = true;
+    const root = hudRootRef.current;
+    const outer = dynamicsOuterRef.current;
+    const livePw = root ? root.clientWidth : d.pw;
+    const livePh = root ? root.clientHeight : d.ph;
+    const liveEr = outer ? outer.getBoundingClientRect() : null;
+    const ew = liveEr && liveEr.width > 0 ? liveEr.width : d.ew;
+    const eh = liveEr && liveEr.height > 0 ? liveEr.height : d.eh;
+    const siblings = getSiblingRects('dynamics');
+    const obstacles = [...siblings, ...getHudObstacleRects()];
+    const resolved = resolveMultiPanelSnapAndAvoidOverlap(
+      d.origX + dx,
+      d.origY + dy,
+      ew,
+      eh,
+      obstacles,
+      livePw,
+      livePh,
+      magneticEnabledRef.current,
+      magneticEnabledRef.current ? siblings : [],
+      { x: d.curX, y: d.curY }
+    );
+    d.curX = resolved.x;
+    d.curY = resolved.y;
+    dynamicsPosRef.current = { x: resolved.x, y: resolved.y };
+    refreshMagneticSeams({ id: 'dynamics', rect: { x: resolved.x, y: resolved.y, w: ew, h: eh } });
+    if (d.detachedFromPin && dynamicsPinnedTopRef.current) {
+      d.detachedFromPin = false;
+      setDynamicsPos({ x: resolved.x, y: resolved.y });
+      setDynamicsPinnedTop(false);
+    }
+    dynamicsPendingPosRef.current = { x: resolved.x, y: resolved.y };
+    if (!dynamicsRafRef.current) {
+      dynamicsRafRef.current = requestAnimationFrame(() => {
+        dynamicsRafRef.current = 0;
+        const next = dynamicsPendingPosRef.current;
+        if (next && dynamicsOuterRef.current && !dynamicsPinnedTopRef.current) {
+          dynamicsOuterRef.current.style.transform = `translate3d(${next.x}px, ${next.y}px, 0)`;
+        }
+      });
+    }
+  };
+
+  const endDynamicsPanelDrag = (e: PointerEvent | React.PointerEvent<HTMLElement>) => {
+    const d = dynamicsDragRef.current;
+    if (!d || d.pointerId !== e.pointerId) return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (dynamicsRafRef.current) {
+      cancelAnimationFrame(dynamicsRafRef.current);
+      dynamicsRafRef.current = 0;
+    }
+    const finalPos = { x: d.curX, y: d.curY };
+    const didMove = d.moved;
+    dynamicsDragRef.current = null;
+    setDynamicsDragging(false);
+    if (didMove) {
+      setDynamicsPos(finalPos);
+      dynamicsPosRef.current = finalPos;
+      try {
+        window.localStorage.setItem('gouache_dynamics_panel_pos_v1', JSON.stringify(finalPos));
+      } catch {}
+      requestAnimationFrame(() => refreshMagneticSeams());
+    }
+  };
+
+  const startDynamicsPanelScale = (e: React.PointerEvent<HTMLElement>) => {
+    if (e.button !== 0 && e.pointerType === 'mouse') return;
+    const outer = dynamicsOuterRef.current;
+    if (!outer) return;
+    e.preventDefault();
+    e.stopPropagation();
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {}
+    const rect = outer.getBoundingClientRect();
+    const baseDiag = Math.max(120, Math.hypot(rect.width, rect.height) / Math.max(0.5, dynamicsScaleRef.current));
+    const coupled = captureCoupledScale('dynamics');
+    dynamicsResizeRef.current = {
+      pointerId: e.pointerId,
+      startClientX: e.clientX,
+      startClientY: e.clientY,
+      startScale: dynamicsScaleRef.current,
+      curScale: dynamicsScaleRef.current,
+      baseDiag,
+      coupled,
+    };
+    setDynamicsScaling(true);
+    if (coupled) setGroupScaling(true);
+  };
+
+  const moveDynamicsPanelScale = (e: React.PointerEvent<HTMLElement>) => {
+    const r = dynamicsResizeRef.current;
+    if (!r || r.pointerId !== e.pointerId) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const delta = (e.clientX - r.startClientX) * 0.72 + (e.clientY - r.startClientY) * 0.72;
+    const rawScale = r.startScale + delta / r.baseDiag;
+    if (r.coupled) {
+      const next = applyCoupledScale('dynamics', r.startScale, r.coupled, rawScale);
+      if (next !== null) r.curScale = next;
+      return;
+    }
+    const root = hudRootRef.current;
+    const inner = dynamicsInnerRef.current;
+    const vpW = root ? root.clientWidth : hudSize.w;
+    const vpH = root ? root.clientHeight : hudSize.h;
+    const natW = inner ? inner.offsetWidth : dynamicsNaturalSize.w;
+    const natH = inner ? inner.offsetHeight : dynamicsNaturalSize.h;
+    const nextScale = computeSafePanelScale(
+      Math.round(rawScale * 100) / 100,
+      natW,
+      natH,
+      vpW,
+      vpH,
+      dynamicsPinnedTopRef.current
+    ).effective;
+    if (nextScale !== r.curScale) {
+      if (!dynamicsPinnedTopRef.current && dynamicsPosRef.current && natW > 0 && natH > 0) {
+        const sw = Math.round(natW * nextScale);
+        const sh = Math.round(natH * nextScale);
+        const obstacles = getObstacleRects('dynamics');
+        const resolved = resolveMultiPanelSnapAndAvoidOverlap(
+          dynamicsPosRef.current.x,
+          dynamicsPosRef.current.y,
+          sw,
+          sh,
+          obstacles,
+          vpW,
+          vpH,
+          false,
+          [],
+          dynamicsPosRef.current
+        );
+        if (
+          nextScale > r.curScale &&
+          obstacles.some((s) => rectsOverlap({ x: resolved.x, y: resolved.y, w: sw, h: sh }, s, PANEL_GAP - 0.5))
+        ) {
+          return;
+        }
+        r.curScale = nextScale;
+        dynamicsScaleRef.current = nextScale;
+        setDynamicsScale(nextScale);
+        if (resolved.x !== dynamicsPosRef.current.x || resolved.y !== dynamicsPosRef.current.y) {
+          const nextPos = { x: resolved.x, y: resolved.y };
+          dynamicsPosRef.current = nextPos;
+          setDynamicsPos(nextPos);
+          if (dynamicsOuterRef.current) {
+            dynamicsOuterRef.current.style.transform = `translate3d(${nextPos.x}px, ${nextPos.y}px, 0)`;
+          }
+        }
+        refreshMagneticSeams({ id: 'dynamics', rect: { x: resolved.x, y: resolved.y, w: sw, h: sh } });
+        return;
+      }
+      r.curScale = nextScale;
+      dynamicsScaleRef.current = nextScale;
+      setDynamicsScale(nextScale);
+    }
+  };
+
+  const endDynamicsPanelScale = (e: React.PointerEvent<HTMLElement>) => {
+    const r = dynamicsResizeRef.current;
+    if (!r || r.pointerId !== e.pointerId) return;
+    e.preventDefault();
+    e.stopPropagation();
+    try {
+      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      }
+    } catch {}
+    const wasCoupled = Boolean(r.coupled);
+    dynamicsResizeRef.current = null;
+    setDynamicsScaling(false);
+    setGroupScaling(false);
+    if (wasCoupled) {
+      try {
+        if (colorPosRef.current) {
+          window.localStorage.setItem('gouache_color_panel_pos_v1', JSON.stringify(colorPosRef.current));
+        }
+        if (dynamicsPosRef.current) {
+          window.localStorage.setItem('gouache_dynamics_panel_pos_v1', JSON.stringify(dynamicsPosRef.current));
+        }
+      } catch {}
+    }
+    requestAnimationFrame(() => refreshMagneticSeams());
+  };
+
+  const toggleDynamicsPinTop = () => {
+    setDynamicsPinnedTop((prev) => {
+      const next = !prev;
+      if (!next && hudRootRef.current && dynamicsOuterRef.current) {
+        const pr = hudRootRef.current.getBoundingClientRect();
+        const er = dynamicsOuterRef.current.getBoundingClientRect();
+        const obstacles = getObstacleRects('dynamics');
+        const basePos = dynamicsPosRef.current ?? {
+          x: Math.round((pr.width - er.width) * 0.5),
+          y: Math.round(er.top - pr.top + 10),
+        };
+        const resolved = resolveMultiPanelSnapAndAvoidOverlap(
+          basePos.x,
+          Math.max(PANEL_MARGIN, basePos.y),
+          er.width,
+          er.height,
+          obstacles,
+          pr.width,
+          pr.height,
+          false,
+          []
+        );
+        const seeded = { x: resolved.x, y: resolved.y };
+        setDynamicsPos(seeded);
+        dynamicsPosRef.current = seeded;
+      }
+      return next;
+    });
+  };
+
+  // Persist Tools Panel pin/scale preferences
+  useEffect(() => {
+    try {
+      window.localStorage.setItem('gouache_tools_panel_pinned_top_v1', toolsPinnedTop ? '1' : '0');
+    } catch {}
+  }, [toolsPinnedTop]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem('gouache_tools_panel_scale_v1', String(Math.round(toolsScale * 100) / 100));
+    } catch {}
+  }, [toolsScale]);
+
+  // Measure unscaled natural dimensions of the Tools Panel so scaling reserves exact height cleanly
+  useEffect(() => {
+    const inner = toolsInnerRef.current;
+    if (!inner || transformActive) return;
+    const measure = () => {
+      const w = Math.ceil(inner.offsetWidth);
+      const h = Math.ceil(inner.offsetHeight);
+      if (w > 0 && h > 0) {
+        setToolsNaturalSize((prev) => (prev.w === w && prev.h === h ? prev : { w, h }));
+      }
+    };
+    measure();
+    if (typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(measure);
+    ro.observe(inner);
+    return () => ro.disconnect();
+  }, [transformActive, isLandscape, toolsPinnedTop, toolsLayout, animationMode, activeCategoryLabel]);
+
+  // Clamp floating tools panel position inside viewport bounds & prevent overlap with Color & Dynamics on rotate/resize
+  useEffect(() => {
+    if (toolsPinnedTop || !toolsPos || transformActive || anyPanelActive) return;
+    const clampCurrent = () => {
+      const root = hudRootRef.current;
+      const outer = toolsOuterRef.current;
+      if (!root || !outer) return;
+      const pr = root.getBoundingClientRect();
+      const er = outer.getBoundingClientRect();
+      const obstacles = getObstacleRects('tools');
+      setToolsPos((prev) => {
+        if (!prev) return prev;
+        const maxX = Math.max(PANEL_MARGIN, pr.width - er.width - PANEL_MARGIN);
+        const maxY = Math.max(PANEL_MARGIN, pr.height - er.height - PANEL_MARGIN);
+        let nx = clamp(prev.x, PANEL_MARGIN, maxX);
+        let ny = clamp(prev.y, PANEL_MARGIN, maxY);
+        if (obstacles.some((s) => rectsOverlap({ x: nx, y: ny, w: er.width, h: er.height }, s, PANEL_GAP - 0.5))) {
+          const res = resolveMultiPanelSnapAndAvoidOverlap(prev.x, prev.y, er.width, er.height, obstacles, pr.width, pr.height, false, [], prev);
+          nx = res.x;
+          ny = res.y;
+        }
+        return nx === prev.x && ny === prev.y ? prev : { x: nx, y: ny };
+      });
+    };
+    const raf = requestAnimationFrame(clampCurrent);
+    window.addEventListener('resize', clampCurrent);
+    return () => {
+      cancelAnimationFrame(raf);
+      window.removeEventListener('resize', clampCurrent);
+    };
+  }, [toolsPinnedTop, toolsLayout, transformActive, anyPanelActive, toolsScale, toolsNaturalSize.w, toolsNaturalSize.h, hudSize.w, hudSize.h, toolsPos === null, colorPinnedTop, colorCollapsed, colorPos, colorScale, dynamicsPinnedTop, dynamicsCollapsed, dynamicsPos, dynamicsScale, openDropdown, hasSelection]);
+
+  const startToolsPanelDrag = (e: React.PointerEvent<HTMLElement>) => {
+    if (e.button !== 0 && e.pointerType === 'mouse') return;
+    const root = hudRootRef.current;
+    const outer = toolsOuterRef.current;
+    if (!root || !outer) return;
+    e.preventDefault();
+    e.stopPropagation();
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {}
+    const pr = root.getBoundingClientRect();
+    const er = outer.getBoundingClientRect();
+    const curX = er.left - pr.left;
+    const curY = er.top - pr.top;
+    toolsDragRef.current = {
+      pointerId: e.pointerId,
+      startClientX: e.clientX,
+      startClientY: e.clientY,
+      origX: curX,
+      origY: curY,
+      moved: false,
+      detachedFromPin: toolsPinnedTopRef.current,
+      curX,
+      curY,
+      pw: pr.width,
+      ph: pr.height,
+      ew: er.width,
+      eh: er.height,
+    };
+    setToolsDragging(true);
+  };
+
+  const moveToolsPanelDrag = (e: PointerEvent | React.PointerEvent<HTMLElement>) => {
+    const d = toolsDragRef.current;
+    if (!d || d.pointerId !== e.pointerId) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const dx = e.clientX - d.startClientX;
+    const dy = e.clientY - d.startClientY;
+    if (!d.moved && Math.hypot(dx, dy) < 5) return;
+    d.moved = true;
+    const root = hudRootRef.current;
+    const outer = toolsOuterRef.current;
+    const livePw = root ? root.clientWidth : d.pw;
+    const livePh = root ? root.clientHeight : d.ph;
+    const liveEr = outer ? outer.getBoundingClientRect() : null;
+    const ew = liveEr && liveEr.width > 0 ? liveEr.width : d.ew;
+    const eh = liveEr && liveEr.height > 0 ? liveEr.height : d.eh;
+    const siblings = getSiblingRects('tools');
+    const obstacles = [...siblings, ...getHudObstacleRects()];
+    const resolved = resolveMultiPanelSnapAndAvoidOverlap(
+      d.origX + dx,
+      d.origY + dy,
+      ew,
+      eh,
+      obstacles,
+      livePw,
+      livePh,
+      magneticEnabledRef.current,
+      magneticEnabledRef.current ? siblings : [],
+      { x: d.curX, y: d.curY }
+    );
+    d.curX = resolved.x;
+    d.curY = resolved.y;
+    toolsPosRef.current = { x: resolved.x, y: resolved.y };
+    refreshMagneticSeams({ id: 'tools', rect: { x: resolved.x, y: resolved.y, w: ew, h: eh } });
+    if (d.detachedFromPin && toolsPinnedTopRef.current) {
+      d.detachedFromPin = false;
+      setToolsPos({ x: resolved.x, y: resolved.y });
+      setToolsPinnedTop(false);
+    }
+    toolsPendingPosRef.current = { x: resolved.x, y: resolved.y };
+    if (!toolsRafRef.current) {
+      toolsRafRef.current = requestAnimationFrame(() => {
+        toolsRafRef.current = 0;
+        const next = toolsPendingPosRef.current;
+        if (next && toolsOuterRef.current && !toolsPinnedTopRef.current) {
+          toolsOuterRef.current.style.transform = `translate3d(${next.x}px, ${next.y}px, 0)`;
+        }
+      });
+    }
+  };
+
+  const endToolsPanelDrag = (e: PointerEvent | React.PointerEvent<HTMLElement>) => {
+    const d = toolsDragRef.current;
+    if (!d || d.pointerId !== e.pointerId) return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (toolsRafRef.current) {
+      cancelAnimationFrame(toolsRafRef.current);
+      toolsRafRef.current = 0;
+    }
+    const finalPos = { x: d.curX, y: d.curY };
+    const didMove = d.moved;
+    toolsDragRef.current = null;
+    setToolsDragging(false);
+    if (didMove) {
+      setToolsPos(finalPos);
+      toolsPosRef.current = finalPos;
+      try {
+        window.localStorage.setItem('gouache_tools_panel_pos_v1', JSON.stringify(finalPos));
+      } catch {}
+      requestAnimationFrame(() => refreshMagneticSeams());
+    }
+  };
+
+  const dragWindowHandlersRef = useRef({
+    moveColor: moveColorPanelDrag,
+    endColor: endColorPanelDrag,
+    moveDynamics: moveDynamicsPanelDrag,
+    endDynamics: endDynamicsPanelDrag,
+    moveTools: moveToolsPanelDrag,
+    endTools: endToolsPanelDrag,
+  });
+  dragWindowHandlersRef.current = {
+    moveColor: moveColorPanelDrag,
+    endColor: endColorPanelDrag,
+    moveDynamics: moveDynamicsPanelDrag,
+    endDynamics: endDynamicsPanelDrag,
+    moveTools: moveToolsPanelDrag,
+    endTools: endToolsPanelDrag,
+  };
+
+  // Drive active drags from window listeners so dragging a pinned panel off Row 2/3 never drops pointer capture on remount
+  useEffect(() => {
+    if (!anyPanelDragging) return;
+    const onMove = (e: PointerEvent) => {
+      const h = dragWindowHandlersRef.current;
+      if (colorDragRef.current?.pointerId === e.pointerId) h.moveColor(e);
+      else if (dynamicsDragRef.current?.pointerId === e.pointerId) h.moveDynamics(e);
+      else if (toolsDragRef.current?.pointerId === e.pointerId) h.moveTools(e);
+    };
+    const onUp = (e: PointerEvent) => {
+      const h = dragWindowHandlersRef.current;
+      if (colorDragRef.current?.pointerId === e.pointerId) h.endColor(e);
+      else if (dynamicsDragRef.current?.pointerId === e.pointerId) h.endDynamics(e);
+      else if (toolsDragRef.current?.pointerId === e.pointerId) h.endTools(e);
+    };
+    window.addEventListener('pointermove', onMove, { passive: false });
+    window.addEventListener('pointerup', onUp, { passive: false });
+    window.addEventListener('pointercancel', onUp, { passive: false });
+    return () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onUp);
+    };
+  }, [anyPanelDragging]);
+
+  const startToolsPanelScale = (e: React.PointerEvent<HTMLElement>) => {
+    if (e.button !== 0 && e.pointerType === 'mouse') return;
+    const outer = toolsOuterRef.current;
+    if (!outer) return;
+    e.preventDefault();
+    e.stopPropagation();
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {}
+    const rect = outer.getBoundingClientRect();
+    const baseDiag = Math.max(120, Math.hypot(rect.width, rect.height) / Math.max(0.5, toolsScaleRef.current));
+    toolsResizeRef.current = {
+      pointerId: e.pointerId,
+      startClientX: e.clientX,
+      startClientY: e.clientY,
+      startScale: toolsScaleRef.current,
+      curScale: toolsScaleRef.current,
+      baseDiag,
+      lastFlipAt: 0,
+    };
+    setToolsFlipHint(null);
+    setToolsScaling(true);
+  };
+
+  const moveToolsPanelScale = (e: React.PointerEvent<HTMLElement>) => {
+    const r = toolsResizeRef.current;
+    if (!r || r.pointerId !== e.pointerId) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const root = hudRootRef.current;
+    const outer = toolsOuterRef.current;
+    const inner = toolsInnerRef.current;
+    const vpW = root ? root.clientWidth : hudSize.w;
+    const vpH = root ? root.clientHeight : hudSize.h;
+    const natW = inner ? inner.offsetWidth : toolsNaturalSize.w;
+    const natH = inner ? inner.offsetHeight : toolsNaturalSize.h;
+    const dx = e.clientX - r.startClientX;
+    const dy = e.clientY - r.startClientY;
+    const now = Date.now();
+    const curLayout = toolsLayoutRef.current;
+    const delta =
+      curLayout === 'vertical' ? dy * 0.75 + dx * 0.35 : dx * 0.72 + dy * 0.72;
+    const rawScale = r.startScale + delta / r.baseDiag;
+
+    // Morph Horizontal <-> Vertical when scaling inward/outward beyond threshold
+    if (now - r.lastFlipAt > 240) {
+      if (curLayout === 'horizontal' && (dx <= -52 || (rawScale <= 0.72 && dx <= -24))) {
+        const nextScale = clamp(Math.round(Math.max(0.8, toolsScaleRef.current) * 100) / 100, 0.75, 1.05);
+        toolsLayoutRef.current = 'vertical';
+        setToolsLayout('vertical');
+        if (toolsPinnedTopRef.current && root && outer) {
+          const pr = root.getBoundingClientRect();
+          const er = outer.getBoundingClientRect();
+          const obstacles = getObstacleRects('tools');
+          const resolved = resolveMultiPanelSnapAndAvoidOverlap(
+            er.left - pr.left,
+            er.top - pr.top,
+            52,
+            Math.min(vpH - 24, 340),
+            obstacles,
+            vpW,
+            vpH,
+            false,
+            []
+          );
+          const seeded = { x: resolved.x, y: resolved.y };
+          toolsPosRef.current = seeded;
+          setToolsPos(seeded);
+          setToolsPinnedTop(false);
+        }
+        r.startClientX = e.clientX;
+        r.startClientY = e.clientY;
+        r.startScale = nextScale;
+        r.curScale = nextScale;
+        r.lastFlipAt = now;
+        toolsScaleRef.current = nextScale;
+        setToolsScale(nextScale);
+        setToolsFlipHint('Vertical');
+        return;
+      }
+      if (curLayout === 'vertical' && dx >= 52) {
+        const nextScale = clamp(Math.round(Math.max(0.8, toolsScaleRef.current) * 100) / 100, 0.75, 1.05);
+        toolsLayoutRef.current = 'horizontal';
+        setToolsLayout('horizontal');
+        r.startClientX = e.clientX;
+        r.startClientY = e.clientY;
+        r.startScale = nextScale;
+        r.curScale = nextScale;
+        r.lastFlipAt = now;
+        toolsScaleRef.current = nextScale;
+        setToolsScale(nextScale);
+        setToolsFlipHint('Horizontal');
+        return;
+      }
+    }
+
+    const nextScale = computeSafePanelScale(
+      Math.round(rawScale * 100) / 100,
+      natW,
+      natH,
+      vpW,
+      vpH,
+      toolsPinnedTopRef.current,
+      undefined,
+      TOOLS_PANEL_MAX_SCALE
+    ).effective;
+    if (nextScale !== r.curScale) {
+      if (!toolsPinnedTopRef.current && toolsPosRef.current && natW > 0 && natH > 0) {
+        const sw = Math.round(natW * nextScale);
+        const sh = Math.round(natH * nextScale);
+        const obstacles = getObstacleRects('tools');
+        const resolved = resolveMultiPanelSnapAndAvoidOverlap(
+          toolsPosRef.current.x,
+          toolsPosRef.current.y,
+          sw,
+          sh,
+          obstacles,
+          vpW,
+          vpH,
+          false,
+          []
+        );
+        if (
+          nextScale > r.curScale &&
+          obstacles.some((s) => rectsOverlap({ x: resolved.x, y: resolved.y, w: sw, h: sh }, s, PANEL_GAP - 0.5))
+        ) {
+          return;
+        }
+        r.curScale = nextScale;
+        toolsScaleRef.current = nextScale;
+        setToolsScale(nextScale);
+        if (resolved.x !== toolsPosRef.current.x || resolved.y !== toolsPosRef.current.y) {
+          const nextPos = { x: resolved.x, y: resolved.y };
+          toolsPosRef.current = nextPos;
+          setToolsPos(nextPos);
+          if (toolsOuterRef.current) {
+            toolsOuterRef.current.style.transform = `translate3d(${nextPos.x}px, ${nextPos.y}px, 0)`;
+          }
+        }
+        refreshMagneticSeams({ id: 'tools', rect: { x: resolved.x, y: resolved.y, w: sw, h: sh } });
+        return;
+      }
+      r.curScale = nextScale;
+      toolsScaleRef.current = nextScale;
+      setToolsScale(nextScale);
+    }
+  };
+
+  const endToolsPanelScale = (e: React.PointerEvent<HTMLElement>) => {
+    const r = toolsResizeRef.current;
+    if (!r || r.pointerId !== e.pointerId) return;
+    e.preventDefault();
+    e.stopPropagation();
+    try {
+      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      }
+    } catch {}
+    toolsResizeRef.current = null;
+    setToolsScaling(false);
+    setToolsFlipHint(null);
+    requestAnimationFrame(() => refreshMagneticSeams());
+  };
+
+  const toggleToolsPinTop = () => {
+    setToolsPinnedTop((prev) => {
+      const next = !prev;
+      if (next && toolsLayoutRef.current === 'vertical') {
+        toolsLayoutRef.current = 'horizontal';
+        setToolsLayout('horizontal');
+      }
+      if (!next && hudRootRef.current && toolsOuterRef.current) {
+        const pr = hudRootRef.current.getBoundingClientRect();
+        const er = toolsOuterRef.current.getBoundingClientRect();
+        const obstacles = getObstacleRects('tools');
+        const basePos = toolsPosRef.current ?? {
+          x: Math.round((pr.width - er.width) * 0.5),
+          y: Math.round(pr.height - er.height - 18),
+        };
+        const resolved = resolveMultiPanelSnapAndAvoidOverlap(
+          basePos.x,
+          Math.max(PANEL_MARGIN, basePos.y),
+          er.width,
+          er.height,
+          obstacles,
+          pr.width,
+          pr.height,
+          false,
+          []
+        );
+        const seeded = { x: resolved.x, y: resolved.y };
+        setToolsPos(seeded);
+        toolsPosRef.current = seeded;
+      }
+      return next;
+    });
+  };
+
+  const renderColorPanelCard = (isFloating: boolean) => {
+    const naturalW = colorNaturalSize.w;
+    const naturalH = colorNaturalSize.h;
+    const hasMeasure = naturalW > 0 && naturalH > 0;
+    const basePanelWidth = !isFloating
+      ? colorRow2BaseW
+      : isLandscape
+      ? Math.min(340, Math.max(222, hudSize.w - 16))
+      : Math.min(368, Math.max(222, hudSize.w - 16));
+    const row2ColorNatW = naturalW || colorRow2BaseW;
+    const row2DynNatW = dynamicsNaturalSize.w || dynamicsRow2BaseW;
+    const totalRow2W = Math.max(320, hudSize.w - 12 - PANEL_GAP);
+    const desiredColorW = row2ColorNatW * clamp(colorScale, 0.45, COLOR_PANEL_MAX_SCALE);
+    const desiredDynW = row2DynNatW * clamp(dynamicsScale, 0.45, DYNAMICS_PANEL_MAX_SCALE);
+    const maxAvailW =
+      !isFloating && row2SideBySide && desiredColorW + desiredDynW > totalRow2W
+        ? Math.max(140, Math.floor((totalRow2W * desiredColorW) / Math.max(1, desiredColorW + desiredDynW)))
+        : undefined;
+    const { effective: effectiveScale } = computeSafePanelScale(
+      colorScale,
+      naturalW,
+      naturalH,
+      hudSize.w,
+      hudSize.h,
+      !isFloating,
+      maxAvailW,
+      COLOR_PANEL_MAX_SCALE
+    );
+    const scaledW = hasMeasure ? Math.round(naturalW * effectiveScale) : undefined;
+    const scaledH = hasMeasure ? Math.round(naturalH * effectiveScale) : undefined;
+    const rawPos = colorPos ?? { x: 16, y: 88 };
+    const pos = isFloating
+      ? {
+          x: clamp(rawPos.x, PANEL_MARGIN, Math.max(PANEL_MARGIN, hudSize.w - (scaledW ?? 0) - PANEL_MARGIN)),
+          y: clamp(rawPos.y, PANEL_MARGIN, Math.max(PANEL_MARGIN, hudSize.h - (scaledH ?? 0) - PANEL_MARGIN)),
+        }
+      : rawPos;
+
+    return (
+      <div
+        ref={colorOuterRef}
+        onPointerDown={(e) => e.stopPropagation()}
+        style={
+          isFloating
+            ? {
+                position: 'absolute',
+                left: 0,
+                top: 0,
+                transform: `translate3d(${pos.x}px, ${pos.y}px, 0)`,
+                width: scaledW ? `${scaledW}px` : undefined,
+                height: scaledH ? `${scaledH}px` : undefined,
+                maxWidth: 'calc(100% - 12px)',
+                maxHeight: 'calc(100% - 12px)',
+                zIndex: 35,
+              }
+            : {
+                position: 'relative',
+                width: scaledW ? `${scaledW}px` : undefined,
+                height: scaledH ? `${scaledH}px` : undefined,
+                maxWidth: '100%',
+              }
+        }
+        className={`pointer-events-auto select-none shrink-0 ${
+          isFloating ? 'touch-none' : ''
+        } ${colorDragging ? 'opacity-95' : ''}`}
+      >
+        <div
+          ref={colorInnerRef}
+          style={{
+            transform: `scale(${effectiveScale})`,
+            transformOrigin: 'top left',
+            width: `${basePanelWidth}px`,
+          }}
+          className={`relative rounded-xl ${
+            isFloating
+              ? 'bg-[#191920]/94 shadow-[0_14px_34px_rgba(0,0,0,0.72)] ring-1 ring-white/15'
+              : 'bg-[#191920]/90 shadow-[0_6px_18px_rgba(0,0,0,0.45)]'
+          } backdrop-blur-md border ${
+            colorPinnedTop && !isFloating ? 'border-[#4584f3]/35' : 'border-white/12'
+          } px-1.5 py-1`}
+        >
+          {magneticEnabled && renderPanelSeams(panelSeams.color, anyPanelDragging || groupScaling)}
+          <div className="flex flex-row items-center gap-1.5 w-full">
+            {/* Drag Handle */}
+            <div
+              onPointerDown={startColorPanelDrag}
+              title={colorPinnedTop ? 'Drag to unpin and move Color Panel' : 'Drag to move Color Panel'}
+              aria-label="Drag Color Panel"
+              style={{ touchAction: 'none' }}
+              className="shrink-0 w-[18px] h-[46px] rounded-lg bg-white/5 hover:bg-white/12 active:bg-[#4584f3]/35 border border-white/10 flex items-center justify-center text-[#8e93a4] hover:text-white cursor-grab active:cursor-grabbing transition-colors"
+            >
+              <Grip className="w-3 h-3" />
+            </div>
+
+            {/* Swatch + Eyedropper + Mode Dropdown + B&W stacked compactly */}
+            <div className="flex flex-col items-center gap-0.5 shrink-0">
+              <div className="flex items-center gap-0.5">
+                <button
+                  type="button"
+                  onClick={() => setOpenDropdown((p) => (p === 'colorExtra' ? null : 'colorExtra'))}
+                  aria-expanded={openDropdown === 'colorExtra'}
+                  title="Swatches, Hex & Dirty Mix"
+                  className={`w-[24px] h-[20px] rounded-md border cursor-pointer transition-transform active:scale-95 ${
+                    openDropdown === 'colorExtra'
+                      ? 'border-[#8ab4ff] ring-1 ring-[#4584f3]'
+                      : 'border-white/35'
+                  }`}
+                  style={{ backgroundColor: rgbCss(fgColor) }}
+                />
+                <button
+                  type="button"
+                  onClick={onToggleEyedropper}
+                  aria-pressed={eyedropperActive}
+                  title="Pick Color"
+                  aria-label="Pick Color"
+                  className={`w-[20px] h-[20px] rounded-md border inline-flex items-center justify-center cursor-pointer ${
+                    eyedropperActive
+                      ? 'bg-[#4584f3] border-[#8ab4ff] text-white'
+                      : 'bg-white/6 border-white/12 text-[#c8ccd8]'
+                  }`}
+                >
+                  <Pipette className="w-2.5 h-2.5" />
+                </button>
+              </div>
+              <div className="flex items-center gap-0.5">
+                <button
+                  type="button"
+                  onClick={() => setOpenDropdown((p) => (p === 'colorMode' ? null : 'colorMode'))}
+                  aria-expanded={openDropdown === 'colorMode'}
+                  title="Color mode & Value Lock"
+                  className={`w-[42px] h-[17px] px-0.5 rounded-md border text-[7.5px] font-semibold uppercase tracking-wide inline-flex items-center justify-center gap-0.5 cursor-pointer transition-colors ${
+                    valueLock
+                      ? 'bg-[#b45309]/35 border-[#fbbf24]/70 text-[#fde68a]'
+                      : openDropdown === 'colorMode'
+                      ? 'bg-[#4584f3] border-[#8ab4ff] text-white'
+                      : 'bg-white/6 border-white/14 text-[#cfd3df]'
+                  }`}
+                >
+                  {valueLock && <Lock className="w-2 h-2 shrink-0" />}
+                  <span>{colorModeLabel}</span>
+                  <ChevronDown className={`w-2 h-2 shrink-0 transition-transform ${openDropdown === 'colorMode' ? 'rotate-180' : ''}`} />
+                </button>
+                {onToggleGrayscalePreview && (
+                  <button
+                    type="button"
+                    onClick={onToggleGrayscalePreview}
+                    aria-pressed={grayscalePreview}
+                    title={grayscalePreview ? 'B&W Value Check: On (tap to restore color)' : 'B&W Value Check (view artwork in grayscale)'}
+                    aria-label="Toggle B&W grayscale value check"
+                    className={`w-[24px] h-[17px] rounded-md border text-[7px] font-bold uppercase inline-flex items-center justify-center cursor-pointer transition-colors ${
+                      grayscalePreview
+                        ? 'bg-[#e8eaef] border-white text-[#121216] shadow-[0_0_8px_rgba(255,255,255,0.4)]'
+                        : 'bg-white/6 border-white/14 text-[#cfd3df]'
+                    }`}
+                  >
+                    B&amp;W
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {/* Mode-Switched Color Controls: HSB Sliders | Color Wheel | LAB Sliders */}
+            {colorPanelMode === 'wheel' ? (
+              <div className="flex-1 min-w-0 flex items-center justify-center gap-1.5 py-0.5">
+                <InlineColorWheel
+                  hsv={hsv}
+                  size={!isFloating && row2SideBySide ? 74 : isLandscape ? 82 : 96}
+                  onChangeHsv={(next) => commitHsv(next)}
+                />
+                <div className="flex flex-col gap-1 min-w-0">
+                  <span className="text-[9px] font-mono text-[#c9cdd9]">{activeHex.toUpperCase()}</span>
+                  <span className={`text-[8.5px] font-mono tabular-nums ${valueLock ? 'text-[#fde68a]' : 'text-[#8e93a4]'}`}>
+                    L* {Math.round(lab[0])}{valueLock ? ' Lock' : ''}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={toggleValueLock}
+                    aria-pressed={valueLock}
+                    className={`h-[19px] px-1.5 rounded-md border text-[8px] font-semibold inline-flex items-center gap-1 cursor-pointer ${
+                      valueLock
+                        ? 'bg-[#b45309]/35 border-[#fbbf24]/70 text-[#fde68a]'
+                        : 'bg-white/6 border-white/12 text-[#b8bcc9]'
+                    }`}
+                  >
+                    {valueLock ? <Lock className="w-2.5 h-2.5" /> : <Unlock className="w-2.5 h-2.5" />}
+                    <span>{valueLock ? 'Locked' : 'Lock L*'}</span>
+                  </button>
+                </div>
+              </div>
+            ) : colorPanelMode === 'lab' ? (
+              <div className="flex-1 min-w-0 flex flex-col justify-center">
+                <MiniGradientSlider
+                  ariaLabel="CIE Lightness"
+                  shortLabel="L*"
+                  value={Math.round(lab[0])}
+                  min={0}
+                  max={100}
+                  valueSuffix=""
+                  background={labLBg}
+                  trackHeight={5}
+                  thumbSize={11}
+                  onChange={(L) => commitLab([L, labRef.current[1], labRef.current[2]], true)}
+                />
+                <MiniGradientSlider
+                  ariaLabel="CIE Green to Red"
+                  shortLabel="a*"
+                  value={Math.round(lab[1])}
+                  min={-128}
+                  max={127}
+                  valueSuffix=""
+                  signed
+                  background={labABg}
+                  trackHeight={5}
+                  thumbSize={11}
+                  onChange={(a) => commitLab([labRef.current[0], a, labRef.current[2]])}
+                />
+                <MiniGradientSlider
+                  ariaLabel="CIE Blue to Yellow"
+                  shortLabel="b*"
+                  value={Math.round(lab[2])}
+                  min={-128}
+                  max={127}
+                  valueSuffix=""
+                  signed
+                  background={labBBg}
+                  trackHeight={5}
+                  thumbSize={11}
+                  onChange={(b) => commitLab([labRef.current[0], labRef.current[1], b])}
+                />
+              </div>
+            ) : (
+              <div className="flex-1 min-w-0 flex flex-col justify-center">
+                <MiniGradientSlider
+                  ariaLabel="Hue"
+                  value={hsv[0]}
+                  min={0}
+                  max={359}
+                  valueSuffix="°"
+                  background={hueBg}
+                  trackHeight={5}
+                  thumbSize={11}
+                  onChange={(h) => commitHsv([h, hsvRef.current[1], hsvRef.current[2]])}
+                />
+                <MiniGradientSlider
+                  ariaLabel="Saturation"
+                  value={Math.round(hsv[1] * 100)}
+                  min={0}
+                  max={100}
+                  background={satBg}
+                  trackHeight={5}
+                  thumbSize={11}
+                  onChange={(s) => commitHsv([hsvRef.current[0], s / 100, hsvRef.current[2]])}
+                />
+                <MiniGradientSlider
+                  ariaLabel="Brightness"
+                  value={Math.round(hsv[2] * 100)}
+                  min={0}
+                  max={100}
+                  background={briBg}
+                  trackHeight={5}
+                  thumbSize={11}
+                  onChange={(v) => commitHsv([hsvRef.current[0], hsvRef.current[1], v / 100], true)}
+                />
+              </div>
+            )}
+
+            <div className="flex flex-col gap-0.5 shrink-0">
+              <button
+                type="button"
+                onClick={toggleColorPinTop}
+                aria-pressed={colorPinnedTop}
+                aria-label={colorPinnedTop ? 'Unpin Color Panel to float freely' : 'Pin Color Panel to top edge'}
+                title={colorPinnedTop ? 'Pinned to top edge (tap to float freely)' : 'Pin to top edge above canvas'}
+                className={`w-[20px] h-[22px] rounded-md inline-flex items-center justify-center cursor-pointer transition-colors ${
+                  colorPinnedTop
+                    ? 'bg-[#4584f3]/28 text-[#93c5fd] hover:bg-[#4584f3]/40'
+                    : 'text-[#8e93a4] hover:text-white hover:bg-white/10'
+                }`}
+              >
+                {colorPinnedTop ? <Pin className="w-2.5 h-2.5" /> : <PinOff className="w-2.5 h-2.5" />}
+              </button>
+              <button
+                type="button"
+                onClick={() => setColorCollapsed(true)}
+                aria-label="Collapse Color Panel"
+                title="Collapse Color Panel"
+                className="w-[20px] h-[22px] rounded-md text-[#8e93a4] hover:text-white hover:bg-white/10 inline-flex items-center justify-center cursor-pointer"
+              >
+                <ChevronUp className="w-3 h-3" />
+              </button>
+            </div>
+          </div>
+
+          {/* Bottom-right diagonal resize/scale grip (double-tap resets to 100%) */}
+          <div
+            onPointerDown={startColorPanelScale}
+            onPointerMove={moveColorPanelScale}
+            onPointerUp={endColorPanelScale}
+            onPointerCancel={endColorPanelScale}
+            onDoubleClick={() => resetColorOrCoupledScale('color')}
+            title={`Scale Color Panel (${Math.round(effectiveScale * 100)}%${magneticEnabled ? ' — scales together when attached to Wet/Temp' : ''} · double-tap to reset)`}
+            aria-label="Scale Color Panel"
+            style={{ touchAction: 'none' }}
+            className="absolute -bottom-0.5 -right-0.5 w-[18px] h-[18px] rounded-br-xl cursor-nwse-resize flex items-end justify-end p-0.5 text-[#8e93a4] hover:text-white"
+          >
+            <svg width="10" height="10" viewBox="0 0 10 10" fill="none" aria-hidden="true">
+              <path d="M9 3L3 9M9 6.5L6.5 9" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
+            </svg>
+          </div>
+
+          {(colorScaling || groupScaling) && (
+            <div className="pointer-events-none absolute top-1 right-1 px-1.5 py-0.5 rounded bg-[#141418]/95 border border-[#4584f3] text-[9.5px] font-mono tabular-nums text-white shadow-lg whitespace-nowrap">
+              {groupScaling ? 'Group · ' : ''}{Math.round(effectiveScale * 100)}%
+            </div>
+          )}
+        </div>
+      </div>
+    );
+  };
+
+  const renderDynamicsPanelCard = (isFloating: boolean) => {
+    const naturalW = dynamicsNaturalSize.w;
+    const naturalH = dynamicsNaturalSize.h;
+    const hasMeasure = naturalW > 0 && naturalH > 0;
+    const basePanelWidth = !isFloating
+      ? dynamicsRow2BaseW
+      : isLandscape
+      ? Math.min(284, Math.max(216, hudSize.w - 16))
+      : Math.min(368, Math.max(216, hudSize.w - 16));
+    const row2ColorNatW = colorNaturalSize.w || colorRow2BaseW;
+    const row2DynNatW = naturalW || dynamicsRow2BaseW;
+    const totalRow2W = Math.max(320, hudSize.w - 12 - PANEL_GAP);
+    const desiredColorW = row2ColorNatW * clamp(colorScale, 0.45, COLOR_PANEL_MAX_SCALE);
+    const desiredDynW = row2DynNatW * clamp(dynamicsScale, 0.45, DYNAMICS_PANEL_MAX_SCALE);
+    const maxAvailW =
+      !isFloating && row2SideBySide && desiredColorW + desiredDynW > totalRow2W
+        ? Math.max(140, Math.floor((totalRow2W * desiredDynW) / Math.max(1, desiredColorW + desiredDynW)))
+        : undefined;
+    const { effective: effectiveDynScale } = computeSafePanelScale(
+      dynamicsScale,
+      naturalW,
+      naturalH,
+      hudSize.w,
+      hudSize.h,
+      !isFloating,
+      maxAvailW,
+      DYNAMICS_PANEL_MAX_SCALE
+    );
+    const scaledW = hasMeasure ? Math.round(naturalW * effectiveDynScale) : undefined;
+    const scaledH = hasMeasure ? Math.round(naturalH * effectiveDynScale) : undefined;
+    const rawPos = dynamicsPos ?? { x: 16, y: 156 };
+    const pos = isFloating
+      ? {
+          x: clamp(rawPos.x, PANEL_MARGIN, Math.max(PANEL_MARGIN, hudSize.w - (scaledW ?? 0) - PANEL_MARGIN)),
+          y: clamp(rawPos.y, PANEL_MARGIN, Math.max(PANEL_MARGIN, hudSize.h - (scaledH ?? 0) - PANEL_MARGIN)),
+        }
+      : rawPos;
+
+    return (
+      <div
+        ref={dynamicsOuterRef}
+        onPointerDown={(e) => e.stopPropagation()}
+        style={
+          isFloating
+            ? {
+                position: 'absolute',
+                left: 0,
+                top: 0,
+                transform: `translate3d(${pos.x}px, ${pos.y}px, 0)`,
+                width: scaledW ? `${scaledW}px` : undefined,
+                height: scaledH ? `${scaledH}px` : undefined,
+                maxWidth: 'calc(100% - 12px)',
+                maxHeight: 'calc(100% - 12px)',
+                zIndex: 35,
+              }
+            : {
+                position: 'relative',
+                width: scaledW ? `${scaledW}px` : undefined,
+                height: scaledH ? `${scaledH}px` : undefined,
+                maxWidth: '100%',
+              }
+        }
+        className={`pointer-events-auto select-none shrink-0 ${
+          isFloating ? 'touch-none' : ''
+        } ${dynamicsDragging ? 'opacity-95' : ''}`}
+      >
+        <div
+          ref={dynamicsInnerRef}
+          style={{
+            transform: `scale(${effectiveDynScale})`,
+            transformOrigin: 'top left',
+            width: `${basePanelWidth}px`,
+          }}
+          className={`relative rounded-xl ${
+            isFloating
+              ? 'bg-[#191920]/94 shadow-[0_14px_34px_rgba(0,0,0,0.72)] ring-1 ring-white/15'
+              : 'bg-[#191920]/90 shadow-[0_6px_18px_rgba(0,0,0,0.45)]'
+          } backdrop-blur-md border ${
+            dynamicsPinnedTop && !isFloating ? 'border-[#4584f3]/35' : 'border-white/12'
+          } px-1.5 py-1`}
+        >
+          {magneticEnabled && renderPanelSeams(panelSeams.dynamics, anyPanelDragging || groupScaling)}
+          <div className="flex flex-row items-center gap-1 w-full">
+            {/* Drag Handle */}
+            <div
+              onPointerDown={startDynamicsPanelDrag}
+              title={dynamicsPinnedTop ? 'Drag to unpin and move Wet/Temp Panel' : 'Drag to move Wet/Temp Panel'}
+              aria-label="Drag Wet/Temp Panel"
+              style={{ touchAction: 'none' }}
+              className="shrink-0 w-[16px] h-[46px] rounded-lg bg-white/5 hover:bg-white/12 active:bg-[#4584f3]/35 border border-white/10 flex items-center justify-center text-[#8e93a4] hover:text-white cursor-grab active:cursor-grabbing transition-colors"
+            >
+              <Grip className="w-3 h-3" />
+            </div>
+
+            {/* 2×2 Sliders Grid: Wet/Dry · Temp · Bristle · Stroke */}
+            <div className="flex-1 min-w-0 grid grid-cols-2 gap-x-2 gap-y-0.5">
+              <MiniGradientSlider
+                ariaLabel="Wet to Dry"
+                shortLabel="Wet/Dry"
+                value={settings.dry}
+                min={0}
+                max={100}
+                background={wetDryBg}
+                trackHeight={4}
+                thumbSize={9.5}
+                onChange={(v) => updateSetting('dry', v)}
+              />
+              <MiniGradientSlider
+                ariaLabel="Warm to Cool Temperature"
+                shortLabel="Temp"
+                value={tempShift}
+                min={-100}
+                max={100}
+                valueSuffix=""
+                signed
+                background={tempBg}
+                trackHeight={4}
+                thumbSize={9.5}
+                onChange={commitTempShift}
+              />
+              <MiniGradientSlider
+                ariaLabel="Bristle Color Jitter"
+                shortLabel="Bristle"
+                value={settings.oilBristleColorVar}
+                min={0}
+                max={100}
+                background={bristleBg}
+                trackHeight={4}
+                thumbSize={9.5}
+                onChange={(v) => updateSetting('oilBristleColorVar', v)}
+              />
+              <MiniGradientSlider
+                ariaLabel="Stroke Color Jitter"
+                shortLabel="Stroke"
+                value={settings.oilStrokeColorVar}
+                min={0}
+                max={100}
+                background={strokeBg}
+                trackHeight={4}
+                thumbSize={9.5}
+                onChange={(v) => updateSetting('oilStrokeColorVar', v)}
+              />
+            </div>
+
+            <div className="flex flex-col gap-0.5 shrink-0">
+              <button
+                type="button"
+                onClick={toggleDynamicsPinTop}
+                aria-pressed={dynamicsPinnedTop}
+                aria-label={dynamicsPinnedTop ? 'Unpin Wet/Temp Panel to float freely' : 'Pin Wet/Temp Panel to top edge'}
+                title={dynamicsPinnedTop ? 'Pinned to top edge (tap to float freely)' : 'Pin to top edge above canvas'}
+                className={`w-[18px] h-[22px] rounded-md inline-flex items-center justify-center cursor-pointer transition-colors ${
+                  dynamicsPinnedTop
+                    ? 'bg-[#4584f3]/28 text-[#93c5fd] hover:bg-[#4584f3]/40'
+                    : 'text-[#8e93a4] hover:text-white hover:bg-white/10'
+                }`}
+              >
+                {dynamicsPinnedTop ? <Pin className="w-2.5 h-2.5" /> : <PinOff className="w-2.5 h-2.5" />}
+              </button>
+              <button
+                type="button"
+                onClick={() => setDynamicsCollapsed(true)}
+                aria-label="Collapse Wet/Temp Panel"
+                title="Collapse Wet/Temp Panel"
+                className="w-[18px] h-[22px] rounded-md text-[#8e93a4] hover:text-white hover:bg-white/10 inline-flex items-center justify-center cursor-pointer"
+              >
+                <ChevronUp className="w-3 h-3" />
+              </button>
+            </div>
+          </div>
+
+          {/* Bottom-right diagonal resize/scale grip (double-tap resets to 100%) */}
+          <div
+            onPointerDown={startDynamicsPanelScale}
+            onPointerMove={moveDynamicsPanelScale}
+            onPointerUp={endDynamicsPanelScale}
+            onPointerCancel={endDynamicsPanelScale}
+            onDoubleClick={() => resetColorOrCoupledScale('dynamics')}
+            title={`Scale Wet/Temp Panel (${Math.round(effectiveDynScale * 100)}%${magneticEnabled ? ' — scales together when attached to Color' : ''} · double-tap to reset)`}
+            aria-label="Scale Wet/Temp Panel"
+            style={{ touchAction: 'none' }}
+            className="absolute -bottom-0.5 -right-0.5 w-[16px] h-[16px] rounded-br-xl cursor-nwse-resize flex items-end justify-end p-0.5 text-[#8e93a4] hover:text-white"
+          >
+            <svg width="9" height="9" viewBox="0 0 10 10" fill="none" aria-hidden="true">
+              <path d="M9 3L3 9M9 6.5L6.5 9" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
+            </svg>
+          </div>
+
+          {(dynamicsScaling || groupScaling) && (
+            <div className="pointer-events-none absolute top-1 right-1 px-1.5 py-0.5 rounded bg-[#141418]/95 border border-[#4584f3] text-[9.5px] font-mono tabular-nums text-white shadow-lg whitespace-nowrap">
+              {groupScaling ? 'Group · ' : ''}{Math.round(effectiveDynScale * 100)}%
+            </div>
+          )}
+        </div>
+      </div>
+    );
+  };
+
+  const renderToolsPanelCard = (isFloating: boolean) => {
+    const isVert = toolsLayout === 'vertical';
+    const naturalW = toolsNaturalSize.w;
+    const naturalH = toolsNaturalSize.h;
+    const hasMeasure = naturalW > 0 && naturalH > 0;
+    const { effective: effectiveToolsScale } = computeSafePanelScale(
+      toolsScale,
+      naturalW,
+      naturalH,
+      hudSize.w,
+      hudSize.h,
+      !isFloating,
+      undefined,
+      TOOLS_PANEL_MAX_SCALE
+    );
+    const scaledW = hasMeasure ? Math.round(naturalW * effectiveToolsScale) : undefined;
+    const scaledH = hasMeasure ? Math.round(naturalH * effectiveToolsScale) : undefined;
+    const rawPos = toolsPos ?? { x: 16, y: 152 };
+    const pos = isFloating
+      ? {
+          x: clamp(rawPos.x, PANEL_MARGIN, Math.max(PANEL_MARGIN, hudSize.w - (scaledW ?? 0) - PANEL_MARGIN)),
+          y: clamp(rawPos.y, PANEL_MARGIN, Math.max(PANEL_MARGIN, hudSize.h - (scaledH ?? 0) - PANEL_MARGIN)),
+        }
+      : rawPos;
+    const maxVertListH = Math.max(120, Math.floor((hudSize.h - 160) / effectiveToolsScale));
+
+    return (
+      <div
+        ref={toolsOuterRef}
+        onPointerDown={(e) => e.stopPropagation()}
+        style={
+          isFloating
+            ? {
+                position: 'absolute',
+                left: 0,
+                top: 0,
+                transform: `translate3d(${pos.x}px, ${pos.y}px, 0)`,
+                width: scaledW ? `${scaledW}px` : undefined,
+                height: scaledH ? `${scaledH}px` : undefined,
+                maxWidth: 'calc(100% - 12px)',
+                maxHeight: 'calc(100% - 12px)',
+                zIndex: 34,
+              }
+            : {
+                position: 'relative',
+                width: scaledW ? `${scaledW}px` : undefined,
+                height: scaledH ? `${scaledH}px` : undefined,
+                maxWidth: '100%',
+              }
+        }
+        className={`pointer-events-auto select-none shrink-0 ${isFloating ? 'touch-none' : ''} ${
+          toolsDragging ? 'opacity-95' : ''
+        }`}
+      >
+        <div
+          ref={toolsInnerRef}
+          style={{
+            transform: `scale(${effectiveToolsScale})`,
+            transformOrigin: 'top left',
+            maxWidth: isVert
+              ? undefined
+              : `${Math.max(220, Math.floor((hudSize.w - 16) / effectiveToolsScale))}px`,
+          }}
+          className={`relative flex ${
+            isVert
+              ? 'flex-col items-center gap-0.5 p-0.5 pb-2.5 w-[52px]'
+              : 'flex-row items-center gap-0.5 p-0.5 pr-1 w-max'
+          } rounded-xl ${
+            isFloating
+              ? 'bg-[#16161b]/94 ring-1 ring-white/15 shadow-[0_14px_34px_rgba(0,0,0,0.72)]'
+              : 'bg-[#16161b]/90 shadow-[0_6px_18px_rgba(0,0,0,0.45)]'
+          } backdrop-blur-md border ${
+            toolsPinnedTop && !isFloating ? 'border-[#4584f3]/35' : 'border-white/12'
+          }`}
+        >
+          {magneticEnabled && renderPanelSeams(panelSeams.tools, anyPanelDragging)}
+          {/* Drag Handle */}
+          <div
+            onPointerDown={startToolsPanelDrag}
+            title={toolsPinnedTop ? 'Drag to unpin and move Tools Panel' : 'Drag to move Tools Panel'}
+            aria-label="Drag Tools Panel"
+            style={{ touchAction: 'none' }}
+            className={`shrink-0 ${
+              isVert ? 'w-[42px] h-[16px]' : 'w-[18px] h-[36px]'
+            } rounded-lg bg-white/5 hover:bg-white/12 active:bg-[#4584f3]/35 border border-white/10 flex items-center justify-center text-[#8e93a4] hover:text-white cursor-grab active:cursor-grabbing transition-colors`}
+          >
+            <Grip className="w-3 h-3" />
+          </div>
+
+          <div
+            style={isVert ? { maxHeight: `${maxVertListH}px` } : undefined}
+            className={`flex ${
+              isVert
+                ? 'flex-col items-center gap-0.5 overflow-y-auto overflow-x-hidden studio-scroll min-h-0'
+                : 'flex-row items-center gap-0.5 overflow-x-auto overflow-y-hidden studio-scroll min-w-0 pr-0.5'
+            }`}
+          >
+            <button
+              type="button"
+              onClick={() => selectTool(nextToggleTarget)}
+              title={`${displayToggleLabel} — tap to switch to ${nextToggleLabel}`}
+              aria-label={`${displayToggleLabel} — tap to switch to ${nextToggleLabel}`}
+              className={`relative h-[36px] ${
+                isVert ? 'w-[44px]' : 'min-w-[44px]'
+              } px-1 rounded-lg flex flex-col items-center justify-center gap-0.5 shrink-0 cursor-pointer transition-colors ${
+                settings.eraserMode && (currentlyShapeLike || currentlyBrushLike)
+                  ? 'bg-[#d94848] text-white shadow-[0_1px_8px_rgba(217,72,72,0.5)]'
+                  : tool === 'smudgeLasso'
+                  ? 'bg-[#c9812e] text-white shadow-[0_1px_8px_rgba(201,129,46,0.5)]'
+                  : currentlyShapeLike || currentlyBrushLike
+                  ? 'bg-[#4584f3] text-white shadow-[0_1px_8px_rgba(69,132,243,0.5)]'
+                  : 'bg-white/8 text-[#dce0ea] hover:text-white hover:bg-white/14'
+              }`}
+            >
+              <span className="scale-[0.86] flex items-center justify-center leading-none">
+                {displayToggleItem?.icon}
+              </span>
+              <span className="text-[7.5px] font-semibold leading-none tracking-tight whitespace-nowrap truncate max-w-full">
+                {displayToggleLabel}
+              </span>
+            </button>
+
+            <div className={`${isVert ? 'w-6 h-px my-0.5' : 'w-px h-6 mx-0.5'} bg-white/14 shrink-0`} aria-hidden="true" />
+
+            <button
+              type="button"
+              onClick={() => setOpenDropdown((p) => (p === 'catPaint' ? null : 'catPaint'))}
+              aria-expanded={openDropdown === 'catPaint'}
+              className={`h-[36px] ${isVert ? 'w-[44px]' : ''} px-1.5 rounded-lg flex flex-col items-center justify-center gap-0.5 shrink-0 cursor-pointer transition-colors ${
+                openDropdown === 'catPaint'
+                  ? 'bg-[#4584f3] text-white'
+                  : (PAINT_TOOL_IDS.includes(tool) || EXTRA_SHAPE_TOOL_IDS.includes(tool)) && !isSmudgeCatActive && !isProCatActive && !isFxCatActive && !settings.eraserMode
+                  ? 'bg-[#4584f3]/22 text-[#cfe0ff]'
+                  : 'text-[#c9cdd9] hover:text-white hover:bg-white/10'
+              }`}
+            >
+              <Paintbrush className="w-3.5 h-3.5" />
+              <span className="text-[7.5px] font-semibold leading-none whitespace-nowrap">
+                {isVert ? 'Paint' : 'Paint Tools'}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setOpenDropdown((p) => (p === 'catSmudge' ? null : 'catSmudge'))}
+              aria-expanded={openDropdown === 'catSmudge'}
+              className={`h-[36px] ${isVert ? 'w-[44px]' : ''} px-1.5 rounded-lg flex flex-col items-center justify-center gap-0.5 shrink-0 cursor-pointer transition-colors ${
+                openDropdown === 'catSmudge'
+                  ? 'bg-[#c9812e] text-white'
+                  : isSmudgeCatActive
+                  ? 'bg-[#c9812e]/28 text-[#fde68a]'
+                  : 'text-[#c9cdd9] hover:text-white hover:bg-white/10'
+              }`}
+            >
+              <Blend className="w-3.5 h-3.5" />
+              <span className="text-[7.5px] font-semibold leading-none whitespace-nowrap">Smudge</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setOpenDropdown((p) => (p === 'catHelpers' ? null : 'catHelpers'))}
+              aria-expanded={openDropdown === 'catHelpers'}
+              className={`h-[36px] ${isVert ? 'w-[44px]' : ''} px-1.5 rounded-lg flex flex-col items-center justify-center gap-0.5 shrink-0 cursor-pointer transition-colors ${
+                openDropdown === 'catHelpers'
+                  ? 'bg-[#0284c7] text-white'
+                  : isHelperCatActive
+                  ? 'bg-[#0284c7]/28 text-[#bae6fd]'
+                  : 'text-[#c9cdd9] hover:text-white hover:bg-white/10'
+              }`}
+            >
+              <Move className="w-3.5 h-3.5" />
+              <span className="text-[7.5px] font-semibold leading-none whitespace-nowrap">Helpers</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setOpenDropdown((p) => (p === 'catPro' ? null : 'catPro'))}
+              aria-expanded={openDropdown === 'catPro'}
+              className={`h-[36px] ${isVert ? 'w-[44px]' : ''} px-1.5 rounded-lg flex flex-col items-center justify-center gap-0.5 shrink-0 cursor-pointer transition-colors ${
+                openDropdown === 'catPro'
+                  ? 'bg-[#b85d3b] text-white'
+                  : isProCatActive
+                  ? 'bg-[#b85d3b]/28 text-[#fed7aa]'
+                  : 'text-[#c9cdd9] hover:text-white hover:bg-white/10'
+              }`}
+            >
+              <Feather className="w-3.5 h-3.5" />
+              <span className="text-[7.5px] font-semibold leading-none whitespace-nowrap">Pro</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setOpenDropdown((p) => (p === 'catFx' ? null : 'catFx'))}
+              aria-expanded={openDropdown === 'catFx'}
+              className={`h-[36px] ${isVert ? 'w-[44px]' : ''} px-1.5 rounded-lg flex flex-col items-center justify-center gap-0.5 shrink-0 cursor-pointer transition-colors ${
+                openDropdown === 'catFx'
+                  ? 'bg-[#0d9488] text-white'
+                  : isFxCatActive
+                  ? 'bg-[#0d9488]/28 text-[#99f6e4]'
+                  : 'text-[#c9cdd9] hover:text-white hover:bg-white/10'
+              }`}
+            >
+              <Sparkles className="w-3.5 h-3.5" />
+              <span className="text-[7.5px] font-semibold leading-none whitespace-nowrap">FX</span>
+            </button>
+
+            <div className={`${isVert ? 'w-6 h-px my-0.5' : 'w-px h-6 mx-0.5'} bg-white/14 shrink-0`} aria-hidden="true" />
+
+            <button
+              type="button"
+              onClick={() => {
+                const next = !settings.eraserMode;
+                setSettings((prev) => ({
+                  ...prev,
+                  eraserMode: next,
+                  smudgeMode: next ? false : prev.smudgeMode,
+                  oilSmudge: next ? false : prev.oilSmudge,
+                  washMode: next ? false : prev.washMode,
+                }));
+                if (next && tool === 'smudgeLasso') selectTool('lasso');
+              }}
+              aria-pressed={settings.eraserMode}
+              title="Global Eraser Mode"
+              className={`h-[36px] ${isVert ? 'w-[44px]' : 'min-w-[36px]'} px-1 rounded-lg flex flex-col items-center justify-center gap-0.5 shrink-0 cursor-pointer transition-colors ${
+                settings.eraserMode
+                  ? 'bg-[#d94848] text-white shadow-[0_1px_8px_rgba(217,72,72,0.5)]'
+                  : 'text-[#c9cdd9] hover:text-white hover:bg-white/10'
+              }`}
+            >
+              <Eraser className="w-3.5 h-3.5" />
+              <span className="text-[7.5px] font-medium leading-none">Erase</span>
+            </button>
+
+            {animationMode && rigToolItems.length > 0 && (
+              <>
+                <div className={`${isVert ? 'w-6 h-px my-0.5' : 'w-px h-6 mx-0.5'} bg-[#38bdf8]/30 shrink-0`} aria-hidden="true" />
+                {rigToolItems.map((rt) => {
+                  const active = tool === rt.id;
+                  return (
+                    <button
+                      key={rt.id}
+                      type="button"
+                      onClick={() => selectTool(rt.id)}
+                      title={rt.label}
+                      aria-pressed={active}
+                      className={`h-[36px] ${isVert ? 'w-[44px]' : 'min-w-[38px]'} px-1 rounded-lg flex flex-col items-center justify-center gap-0.5 shrink-0 cursor-pointer transition-colors ${
+                        active
+                          ? rt.group === 'bone'
+                            ? 'bg-[#0284c7] text-white'
+                            : 'bg-[#d97706] text-white'
+                          : 'text-[#9bd5ff] hover:text-white hover:bg-white/10'
+                      }`}
+                    >
+                      <span className="scale-[0.86] flex items-center justify-center leading-none">
+                        {rt.icon}
+                      </span>
+                      <span className="text-[7.5px] font-medium leading-none whitespace-nowrap">
+                        {SHORT_LABELS[rt.id] ?? rt.label}
+                      </span>
+                    </button>
+                  );
+                })}
+              </>
+            )}
+          </div>
+
+          <div className={`${isVert ? 'w-6 h-px my-0.5' : 'w-px h-6 mx-0.5'} bg-white/18 shrink-0`} aria-hidden="true" />
+
+          <button
+            type="button"
+            onClick={() => {
+              if (openDropdown === 'toolSettings') {
+                setOpenDropdown(null);
+              } else {
+                setStudioTab(defaultTabForTool(tool, settings, animationMode));
+                setOpenDropdown('toolSettings');
+              }
+            }}
+            aria-expanded={openDropdown === 'toolSettings'}
+            aria-label="Current Tool Settings"
+            title="Current Tool Settings"
+            className={`h-[36px] ${isVert ? 'w-[44px] px-1' : 'px-2'} rounded-lg flex flex-col items-center justify-center gap-0.5 shrink-0 cursor-pointer transition-colors ${
+              openDropdown === 'toolSettings'
+                ? 'bg-[#4584f3] text-white'
+                : 'bg-white/8 text-[#e5e8f2] hover:bg-white/14'
+            }`}
+          >
+            <span className="flex items-center gap-1 leading-none">
+              <span
+                className="w-1.5 h-1.5 rounded-full shrink-0"
+                style={{ backgroundColor: openDropdown === 'toolSettings' ? '#ffffff' : activeCtx.accent }}
+              />
+              <ChevronDown
+                className={`w-3 h-3 transition-transform ${openDropdown === 'toolSettings' ? 'rotate-180' : ''}`}
+              />
+            </span>
+            <span className={`text-[7.5px] font-semibold leading-none whitespace-nowrap truncate ${isVert ? 'max-w-[40px]' : 'max-w-[66px]'}`}>
+              {activeCategoryLabel}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            onClick={toggleToolsPinTop}
+            aria-pressed={toolsPinnedTop}
+            aria-label={toolsPinnedTop ? 'Unpin Tools Panel to float freely' : 'Pin Tools Panel to top edge'}
+            title={toolsPinnedTop ? 'Pinned to top edge (tap to float freely)' : 'Pin to top edge above canvas'}
+            className={`shrink-0 ${
+              isVert ? 'w-[36px] h-[20px]' : 'w-[20px] h-[34px]'
+            } rounded-md inline-flex items-center justify-center cursor-pointer transition-colors ${
+              toolsPinnedTop
+                ? 'bg-[#4584f3]/28 text-[#93c5fd] hover:bg-[#4584f3]/40'
+                : 'text-[#8e93a4] hover:text-white hover:bg-white/10'
+            }`}
+          >
+            {toolsPinnedTop ? <Pin className="w-2.5 h-2.5" /> : <PinOff className="w-2.5 h-2.5" />}
+          </button>
+
+          {/* Bottom-right scale grip: pull inward for Vertical, outward for Horizontal, double-tap to reset */}
+          <div
+            onPointerDown={startToolsPanelScale}
+            onPointerMove={moveToolsPanelScale}
+            onPointerUp={endToolsPanelScale}
+            onPointerCancel={endToolsPanelScale}
+            onDoubleClick={() => {
+              setToolsScale(1);
+              toolsLayoutRef.current = 'horizontal';
+              setToolsLayout('horizontal');
+            }}
+            title={`Scale Tools Panel (${Math.round(effectiveToolsScale * 100)}% — drag inward for Vertical / outward for Horizontal · double-tap to reset)`}
+            aria-label="Scale Tools Panel"
+            style={{ touchAction: 'none' }}
+            className="absolute -bottom-0.5 -right-0.5 w-[16px] h-[16px] rounded-br-xl cursor-nwse-resize flex items-end justify-end p-0.5 text-[#8e93a4] hover:text-white"
+          >
+            <svg width="9" height="9" viewBox="0 0 10 10" fill="none" aria-hidden="true">
+              <path d="M9 3L3 9M9 6.5L6.5 9" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
+            </svg>
+          </div>
+
+          {toolsScaling && (
+            <div className="pointer-events-none absolute top-1 right-1 px-1.5 py-0.5 rounded bg-[#141418]/95 border border-[#4584f3] text-[9.5px] font-mono tabular-nums text-white shadow-lg whitespace-nowrap z-30">
+              {toolsFlipHint ? `${toolsFlipHint} · ` : ''}{Math.round(effectiveToolsScale * 100)}%
+            </div>
+          )}
+        </div>
+      </div>
+    );
+  };
+
   // Pure Zen Mode
   if (hudHidden) {
     return (
@@ -773,12 +3842,17 @@ export const PhoneStudioHud: React.FC<PhoneStudioHudProps> = ({
         }}
         className="absolute pointer-events-none flex flex-col items-center gap-1"
       >
-        {/* ROW 1: Slim Top Corner Micro-Clusters */}
-        <div className="w-full flex items-center justify-between gap-1.5">
-          {/* Left: Menu + Undo + Redo */}
+        <div
+          ref={pinnedTopStackRef}
+          className="relative z-40 w-full flex flex-col items-center gap-0.5 shrink-0"
+        >
+        {/* ROW 1: Slim Top Corner Micro-Clusters (Save bar left, Studio bar right) */}
+        <div className="w-full flex items-start justify-between gap-1.5">
+          {/* Left: Menu + Undo + Redo + Save */}
           <div
+            ref={leftCornerBarRef}
             onPointerDown={(e) => e.stopPropagation()}
-            className="pointer-events-auto relative flex items-center gap-0.5 p-0.5 rounded-xl bg-[#16161b]/84 backdrop-blur-md border border-white/12 shadow-[0_6px_18px_rgba(0,0,0,0.48)]"
+            className="pointer-events-auto relative shrink-0 flex items-center gap-0.5 p-0.5 rounded-xl bg-[#16161b]/84 backdrop-blur-md border border-white/12 shadow-[0_6px_18px_rgba(0,0,0,0.48)]"
           >
             <button
               type="button"
@@ -840,27 +3914,46 @@ export const PhoneStudioHud: React.FC<PhoneStudioHudProps> = ({
             </button>
           </div>
 
-          {/* Center mini swatch chip when Color Panel is collapsed */}
-          {colorCollapsed && (
-            <button
-              type="button"
-              onPointerDown={(e) => e.stopPropagation()}
-              onClick={() => setColorCollapsed(false)}
-              className="pointer-events-auto h-[30px] px-2 rounded-xl bg-[#16161b]/84 backdrop-blur-md border border-white/12 inline-flex items-center gap-1.5 text-[10px] font-medium text-[#eceef2] shadow-md cursor-pointer"
-            >
-              <span
-                className="w-3.5 h-3.5 rounded-full border border-white/45"
-                style={{ backgroundColor: rgbCss(fgColor) }}
-              />
-              <span>Color</span>
-              <ChevronDown className="w-3 h-3 opacity-80" />
-            </button>
-          )}
+          {/* Center slot: collapsed restore chips only (Color & Wet/Temp never get stuck between Save & Studio) */}
+          <div className="flex-1 min-w-0 flex items-center justify-center">
+            {(colorCollapsed || dynamicsCollapsed) && (
+              <div ref={collapseChipsRef} className="w-fit flex items-center justify-center gap-1">
+                {colorCollapsed && (
+                  <button
+                    type="button"
+                    onPointerDown={(e) => e.stopPropagation()}
+                    onClick={() => setColorCollapsed(false)}
+                    className="pointer-events-auto shrink-0 h-[28px] px-2 rounded-xl bg-[#16161b]/84 backdrop-blur-md border border-white/12 inline-flex items-center gap-1.5 text-[10px] font-medium text-[#eceef2] shadow-md cursor-pointer"
+                  >
+                    <span
+                      className="w-3 h-3 rounded-full border border-white/45"
+                      style={{ backgroundColor: rgbCss(fgColor) }}
+                    />
+                    <span>Color</span>
+                    <ChevronDown className="w-3 h-3 opacity-80" />
+                  </button>
+                )}
+                {dynamicsCollapsed && (
+                  <button
+                    type="button"
+                    onPointerDown={(e) => e.stopPropagation()}
+                    onClick={() => setDynamicsCollapsed(false)}
+                    className="pointer-events-auto shrink-0 h-[28px] px-2 rounded-xl bg-[#16161b]/84 backdrop-blur-md border border-white/12 inline-flex items-center gap-1 text-[10px] font-medium text-[#eceef2] shadow-md cursor-pointer"
+                  >
+                    <Droplets className="w-3 h-3 text-[#7dd3fc]" />
+                    <span>Wet/Temp</span>
+                    <ChevronDown className="w-3 h-3 opacity-80" />
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
 
           {/* Right: Studio + Wet Lighting Bulb (icon-only) + Layers */}
           <div
+            ref={rightCornerBarRef}
             onPointerDown={(e) => e.stopPropagation()}
-            className="pointer-events-auto flex items-center gap-0.5 p-0.5 rounded-xl bg-[#16161b]/84 backdrop-blur-md border border-white/12 shadow-[0_6px_18px_rgba(0,0,0,0.48)]"
+            className="pointer-events-auto shrink-0 flex items-center gap-0.5 p-0.5 rounded-xl bg-[#16161b]/84 backdrop-blur-md border border-white/12 shadow-[0_6px_18px_rgba(0,0,0,0.48)]"
           >
             <button
               type="button"
@@ -906,495 +3999,27 @@ export const PhoneStudioHud: React.FC<PhoneStudioHudProps> = ({
           </div>
         </div>
 
-        {/* ROW 2: COMPACT COLOR PANEL (H/S/B + ALWAYS-VISIBLE Wet/Dry, Warm/Cool, Bristle, Stroke) */}
-        {!transformActive && !colorCollapsed && (
-          <div
-            onPointerDown={(e) => e.stopPropagation()}
-            className={`pointer-events-auto relative ${
-              isLandscape ? 'w-[min(560px,calc(100%-8px))]' : 'w-[min(368px,100%)]'
-            } rounded-xl bg-[#191920]/88 backdrop-blur-md border border-white/12 shadow-[0_8px_22px_rgba(0,0,0,0.52)] px-1.5 py-1`}
-          >
-            <div className={`flex ${isLandscape ? 'flex-row items-center gap-2' : 'flex-col gap-1'}`}>
-              {/* H / S / B Section + Swatch/Pick/Collapse */}
-              <div className={`flex items-center gap-1.5 ${isLandscape ? 'flex-1 min-w-0' : 'w-full'}`}>
-                {/* Swatch + Eyedropper + Mode Dropdown trigger stacked compactly */}
-                <div className="flex flex-col items-center gap-0.5 shrink-0">
-                  <div className="flex items-center gap-0.5">
-                    <button
-                      type="button"
-                      onClick={() => setOpenDropdown((p) => (p === 'colorExtra' ? null : 'colorExtra'))}
-                      aria-expanded={openDropdown === 'colorExtra'}
-                      title="Swatches, Hex & Dirty Mix"
-                      className={`w-[24px] h-[20px] rounded-md border cursor-pointer transition-transform active:scale-95 ${
-                        openDropdown === 'colorExtra'
-                          ? 'border-[#8ab4ff] ring-1 ring-[#4584f3]'
-                          : 'border-white/35'
-                      }`}
-                      style={{ backgroundColor: rgbCss(fgColor) }}
-                    />
-                    <button
-                      type="button"
-                      onClick={onToggleEyedropper}
-                      aria-pressed={eyedropperActive}
-                      title="Pick Color"
-                      aria-label="Pick Color"
-                      className={`w-[20px] h-[20px] rounded-md border inline-flex items-center justify-center cursor-pointer ${
-                        eyedropperActive
-                          ? 'bg-[#4584f3] border-[#8ab4ff] text-white'
-                          : 'bg-white/6 border-white/12 text-[#c8ccd8]'
-                      }`}
-                    >
-                      <Pipette className="w-2.5 h-2.5" />
-                    </button>
-                  </div>
-                  <div className="flex items-center gap-0.5">
-                    <button
-                      type="button"
-                      onClick={() => setOpenDropdown((p) => (p === 'colorMode' ? null : 'colorMode'))}
-                      aria-expanded={openDropdown === 'colorMode'}
-                      title="Color mode & Value Lock"
-                      className={`w-[42px] h-[17px] px-0.5 rounded-md border text-[7.5px] font-semibold uppercase tracking-wide inline-flex items-center justify-center gap-0.5 cursor-pointer transition-colors ${
-                        valueLock
-                          ? 'bg-[#b45309]/35 border-[#fbbf24]/70 text-[#fde68a]'
-                          : openDropdown === 'colorMode'
-                          ? 'bg-[#4584f3] border-[#8ab4ff] text-white'
-                          : 'bg-white/6 border-white/14 text-[#cfd3df]'
-                      }`}
-                    >
-                      {valueLock && <Lock className="w-2 h-2 shrink-0" />}
-                      <span>{colorModeLabel}</span>
-                      <ChevronDown className={`w-2 h-2 shrink-0 transition-transform ${openDropdown === 'colorMode' ? 'rotate-180' : ''}`} />
-                    </button>
-                    {onToggleGrayscalePreview && (
-                      <button
-                        type="button"
-                        onClick={onToggleGrayscalePreview}
-                        aria-pressed={grayscalePreview}
-                        title={grayscalePreview ? 'B&W Value Check: On (tap to restore color)' : 'B&W Value Check (view artwork in grayscale)'}
-                        aria-label="Toggle B&W grayscale value check"
-                        className={`w-[24px] h-[17px] rounded-md border text-[7px] font-bold uppercase inline-flex items-center justify-center cursor-pointer transition-colors ${
-                          grayscalePreview
-                            ? 'bg-[#e8eaef] border-white text-[#121216] shadow-[0_0_8px_rgba(255,255,255,0.4)]'
-                            : 'bg-white/6 border-white/14 text-[#cfd3df]'
-                        }`}
-                      >
-                        B&amp;W
-                      </button>
-                    )}
-                  </div>
-                </div>
-
-                {/* Mode-Switched Color Controls: HSB Sliders | Color Wheel | LAB Sliders */}
-                {colorPanelMode === 'wheel' ? (
-                  <div className="flex-1 min-w-0 flex items-center justify-center gap-2 py-0.5">
-                    <InlineColorWheel
-                      hsv={hsv}
-                      size={isLandscape ? 88 : 104}
-                      onChangeHsv={(next) => commitHsv(next)}
-                    />
-                    <div className="flex flex-col gap-1 min-w-0">
-                      <span className="text-[9.5px] font-mono text-[#c9cdd9]">{activeHex.toUpperCase()}</span>
-                      <span className={`text-[9px] font-mono tabular-nums ${valueLock ? 'text-[#fde68a]' : 'text-[#8e93a4]'}`}>
-                        L* {Math.round(lab[0])}{valueLock ? ' Lock' : ''}
-                      </span>
-                      <button
-                        type="button"
-                        onClick={toggleValueLock}
-                        aria-pressed={valueLock}
-                        className={`h-[20px] px-1.5 rounded-md border text-[8.5px] font-semibold inline-flex items-center gap-1 cursor-pointer ${
-                          valueLock
-                            ? 'bg-[#b45309]/35 border-[#fbbf24]/70 text-[#fde68a]'
-                            : 'bg-white/6 border-white/12 text-[#b8bcc9]'
-                        }`}
-                      >
-                        {valueLock ? <Lock className="w-2.5 h-2.5" /> : <Unlock className="w-2.5 h-2.5" />}
-                        <span>{valueLock ? 'Locked' : 'Lock L*'}</span>
-                      </button>
-                    </div>
-                  </div>
-                ) : colorPanelMode === 'lab' ? (
-                  <div className="flex-1 min-w-0 flex flex-col justify-center">
-                    <MiniGradientSlider
-                      ariaLabel="CIE Lightness"
-                      shortLabel="L*"
-                      value={Math.round(lab[0])}
-                      min={0}
-                      max={100}
-                      valueSuffix=""
-                      background={labLBg}
-                      trackHeight={5}
-                      thumbSize={11}
-                      onChange={(L) => commitLab([L, labRef.current[1], labRef.current[2]], true)}
-                    />
-                    <MiniGradientSlider
-                      ariaLabel="CIE Green to Red"
-                      shortLabel="a*"
-                      value={Math.round(lab[1])}
-                      min={-128}
-                      max={127}
-                      valueSuffix=""
-                      signed
-                      background={labABg}
-                      trackHeight={5}
-                      thumbSize={11}
-                      onChange={(a) => commitLab([labRef.current[0], a, labRef.current[2]])}
-                    />
-                    <MiniGradientSlider
-                      ariaLabel="CIE Blue to Yellow"
-                      shortLabel="b*"
-                      value={Math.round(lab[2])}
-                      min={-128}
-                      max={127}
-                      valueSuffix=""
-                      signed
-                      background={labBBg}
-                      trackHeight={5}
-                      thumbSize={11}
-                      onChange={(b) => commitLab([labRef.current[0], labRef.current[1], b])}
-                    />
-                  </div>
-                ) : (
-                  <div className="flex-1 min-w-0 flex flex-col justify-center">
-                    <MiniGradientSlider
-                      ariaLabel="Hue"
-                      value={hsv[0]}
-                      min={0}
-                      max={359}
-                      valueSuffix="°"
-                      background={hueBg}
-                      trackHeight={5}
-                      thumbSize={11}
-                      onChange={(h) => commitHsv([h, hsvRef.current[1], hsvRef.current[2]])}
-                    />
-                    <MiniGradientSlider
-                      ariaLabel="Saturation"
-                      value={Math.round(hsv[1] * 100)}
-                      min={0}
-                      max={100}
-                      background={satBg}
-                      trackHeight={5}
-                      thumbSize={11}
-                      onChange={(s) => commitHsv([hsvRef.current[0], s / 100, hsvRef.current[2]])}
-                    />
-                    <MiniGradientSlider
-                      ariaLabel="Brightness"
-                      value={Math.round(hsv[2] * 100)}
-                      min={0}
-                      max={100}
-                      background={briBg}
-                      trackHeight={5}
-                      thumbSize={11}
-                      onChange={(v) => commitHsv([hsvRef.current[0], hsvRef.current[1], v / 100], true)}
-                    />
-                  </div>
-                )}
-
-                {!isLandscape && (
-                  <button
-                    type="button"
-                    onClick={() => setColorCollapsed(true)}
-                    aria-label="Collapse Color Panel"
-                    title="Collapse Color Panel"
-                    className="w-[18px] h-[38px] rounded-md text-[#8e93a4] hover:text-white hover:bg-white/10 inline-flex items-center justify-center shrink-0 cursor-pointer"
-                  >
-                    <ChevronUp className="w-3 h-3" />
-                  </button>
-                )}
-              </div>
-
-              {/* ALWAYS-VISIBLE: Wet/Dry · Warm/Cool · Bristle Jitter · Stroke Jitter */}
-              <div
-                className={`grid grid-cols-2 gap-x-2 gap-y-0 ${
-                  isLandscape
-                    ? 'w-[244px] shrink-0 pl-2 border-l border-white/10'
-                    : 'w-full pt-0.5 border-t border-white/10'
-                }`}
-              >
-                <MiniGradientSlider
-                  ariaLabel="Wet to Dry"
-                  shortLabel="Wet/Dry"
-                  value={settings.dry}
-                  min={0}
-                  max={100}
-                  background={wetDryBg}
-                  trackHeight={3.5}
-                  thumbSize={9}
-                  onChange={(v) => updateSetting('dry', v)}
-                />
-                <MiniGradientSlider
-                  ariaLabel="Warm to Cool Temperature"
-                  shortLabel="Temp"
-                  value={tempShift}
-                  min={-100}
-                  max={100}
-                  valueSuffix=""
-                  signed
-                  background={tempBg}
-                  trackHeight={3.5}
-                  thumbSize={9}
-                  onChange={commitTempShift}
-                />
-                <MiniGradientSlider
-                  ariaLabel="Bristle Color Jitter"
-                  shortLabel="Bristle"
-                  value={settings.oilBristleColorVar}
-                  min={0}
-                  max={100}
-                  background={bristleBg}
-                  trackHeight={3.5}
-                  thumbSize={9}
-                  onChange={(v) => updateSetting('oilBristleColorVar', v)}
-                />
-                <MiniGradientSlider
-                  ariaLabel="Stroke Color Jitter"
-                  shortLabel="Stroke"
-                  value={settings.oilStrokeColorVar}
-                  min={0}
-                  max={100}
-                  background={strokeBg}
-                  trackHeight={3.5}
-                  thumbSize={9}
-                  onChange={(v) => updateSetting('oilStrokeColorVar', v)}
-                />
-              </div>
-
-              {isLandscape && (
-                <button
-                  type="button"
-                  onClick={() => setColorCollapsed(true)}
-                  aria-label="Collapse Color Panel"
-                  title="Collapse Color Panel"
-                  className="w-[18px] h-[34px] rounded-md text-[#8e93a4] hover:text-white hover:bg-white/10 inline-flex items-center justify-center shrink-0 cursor-pointer"
-                >
-                  <ChevronUp className="w-3 h-3" />
-                </button>
-              )}
-            </div>
-          </div>
-        )}
-
-        {/* ROW 3: ULTRA-COMPACT CATEGORIZED TOOL ICONS STRIP + ACTIVE TOOL SETTINGS DROPDOWN */}
+        {/* ROW 2: FULL-WIDTH PINNED COLOR & WET/TEMP PANELS (below Save & Studio bars) */}
         {!transformActive && (
-          <div
-            onPointerDown={(e) => e.stopPropagation()}
-            className={`pointer-events-auto relative ${
-              isLandscape ? 'max-w-[calc(100%-8px)]' : 'max-w-full'
-            } flex items-center gap-0.5 p-0.5 rounded-xl bg-[#16161b]/88 backdrop-blur-md border border-white/12 shadow-[0_8px_22px_rgba(0,0,0,0.52)]`}
-          >
-            {/* Horizontally scrollable single smart Lasso/Brush toggle + 5 categories */}
-            <div className="flex items-center gap-0.5 overflow-x-auto overflow-y-hidden studio-scroll min-w-0 pr-0.5">
-              <button
-                type="button"
-                onClick={() => selectTool(nextToggleTarget)}
-                title={`${displayToggleLabel} — tap to switch to ${nextToggleLabel}`}
-                aria-label={`${displayToggleLabel} — tap to switch to ${nextToggleLabel}`}
-                className={`relative h-[36px] min-w-[44px] px-1.5 rounded-lg flex flex-col items-center justify-center gap-0.5 shrink-0 cursor-pointer transition-colors ${
-                  settings.eraserMode && (currentlyShapeLike || currentlyBrushLike)
-                    ? 'bg-[#d94848] text-white shadow-[0_1px_8px_rgba(217,72,72,0.5)]'
-                    : tool === 'smudgeLasso'
-                    ? 'bg-[#c9812e] text-white shadow-[0_1px_8px_rgba(201,129,46,0.5)]'
-                    : currentlyShapeLike || currentlyBrushLike
-                    ? 'bg-[#4584f3] text-white shadow-[0_1px_8px_rgba(69,132,243,0.5)]'
-                    : 'bg-white/8 text-[#dce0ea] hover:text-white hover:bg-white/14'
-                }`}
-              >
-                <span className="scale-[0.86] flex items-center justify-center leading-none">
-                  {displayToggleItem?.icon}
-                </span>
-                <span className="text-[7.5px] font-semibold leading-none tracking-tight whitespace-nowrap">
-                  {displayToggleLabel}
-                </span>
-              </button>
-
-              <div className="w-px h-6 bg-white/14 mx-0.5 shrink-0" aria-hidden="true" />
-
-              {/* Paint Tools Category */}
-              <button
-                type="button"
-                onClick={() => setOpenDropdown((p) => (p === 'catPaint' ? null : 'catPaint'))}
-                aria-expanded={openDropdown === 'catPaint'}
-                className={`h-[36px] px-1.5 rounded-lg flex flex-col items-center justify-center gap-0.5 shrink-0 cursor-pointer transition-colors ${
-                  openDropdown === 'catPaint'
-                    ? 'bg-[#4584f3] text-white'
-                    : (PAINT_TOOL_IDS.includes(tool) || EXTRA_SHAPE_TOOL_IDS.includes(tool)) && !isSmudgeCatActive && !isProCatActive && !isFxCatActive && !settings.eraserMode
-                    ? 'bg-[#4584f3]/22 text-[#cfe0ff]'
-                    : 'text-[#c9cdd9] hover:text-white hover:bg-white/10'
-                }`}
-              >
-                <Paintbrush className="w-3.5 h-3.5" />
-                <span className="text-[7.5px] font-semibold leading-none whitespace-nowrap">Paint Tools</span>
-              </button>
-
-              {/* Smudge Category (Wet Smudge, Oil Smudge, Oil Mix, Mix Noise) */}
-              <button
-                type="button"
-                onClick={() => setOpenDropdown((p) => (p === 'catSmudge' ? null : 'catSmudge'))}
-                aria-expanded={openDropdown === 'catSmudge'}
-                className={`h-[36px] px-1.5 rounded-lg flex flex-col items-center justify-center gap-0.5 shrink-0 cursor-pointer transition-colors ${
-                  openDropdown === 'catSmudge'
-                    ? 'bg-[#c9812e] text-white'
-                    : isSmudgeCatActive
-                    ? 'bg-[#c9812e]/28 text-[#fde68a]'
-                    : 'text-[#c9cdd9] hover:text-white hover:bg-white/10'
-                }`}
-              >
-                <Blend className="w-3.5 h-3.5" />
-                <span className="text-[7.5px] font-semibold leading-none whitespace-nowrap">Smudge</span>
-              </button>
-
-              {/* Helpers Category (Pen, Tape, Puppet, Pick, Transform) */}
-              <button
-                type="button"
-                onClick={() => setOpenDropdown((p) => (p === 'catHelpers' ? null : 'catHelpers'))}
-                aria-expanded={openDropdown === 'catHelpers'}
-                className={`h-[36px] px-1.5 rounded-lg flex flex-col items-center justify-center gap-0.5 shrink-0 cursor-pointer transition-colors ${
-                  openDropdown === 'catHelpers'
-                    ? 'bg-[#0284c7] text-white'
-                    : isHelperCatActive
-                    ? 'bg-[#0284c7]/28 text-[#bae6fd]'
-                    : 'text-[#c9cdd9] hover:text-white hover:bg-white/10'
-                }`}
-              >
-                <Move className="w-3.5 h-3.5" />
-                <span className="text-[7.5px] font-semibold leading-none whitespace-nowrap">Helpers</span>
-              </button>
-
-              {/* Pro Category (Gouache Pro, Pro Mode) */}
-              <button
-                type="button"
-                onClick={() => setOpenDropdown((p) => (p === 'catPro' ? null : 'catPro'))}
-                aria-expanded={openDropdown === 'catPro'}
-                className={`h-[36px] px-1.5 rounded-lg flex flex-col items-center justify-center gap-0.5 shrink-0 cursor-pointer transition-colors ${
-                  openDropdown === 'catPro'
-                    ? 'bg-[#b85d3b] text-white'
-                    : isProCatActive
-                    ? 'bg-[#b85d3b]/28 text-[#fed7aa]'
-                    : 'text-[#c9cdd9] hover:text-white hover:bg-white/10'
-                }`}
-              >
-                <Feather className="w-3.5 h-3.5" />
-                <span className="text-[7.5px] font-semibold leading-none whitespace-nowrap">Pro</span>
-              </button>
-
-              {/* FX Category (Pure Noise, Hatch Charcoal) */}
-              <button
-                type="button"
-                onClick={() => setOpenDropdown((p) => (p === 'catFx' ? null : 'catFx'))}
-                aria-expanded={openDropdown === 'catFx'}
-                className={`h-[36px] px-1.5 rounded-lg flex flex-col items-center justify-center gap-0.5 shrink-0 cursor-pointer transition-colors ${
-                  openDropdown === 'catFx'
-                    ? 'bg-[#0d9488] text-white'
-                    : isFxCatActive
-                    ? 'bg-[#0d9488]/28 text-[#99f6e4]'
-                    : 'text-[#c9cdd9] hover:text-white hover:bg-white/10'
-                }`}
-              >
-                <Sparkles className="w-3.5 h-3.5" />
-                <span className="text-[7.5px] font-semibold leading-none whitespace-nowrap">FX</span>
-              </button>
-
-              <div className="w-px h-6 bg-white/14 mx-0.5 shrink-0" aria-hidden="true" />
-
-              {/* Quick Global Eraser Toggle */}
-              <button
-                type="button"
-                onClick={() => {
-                  const next = !settings.eraserMode;
-                  setSettings((prev) => ({
-                    ...prev,
-                    eraserMode: next,
-                    smudgeMode: next ? false : prev.smudgeMode,
-                    oilSmudge: next ? false : prev.oilSmudge,
-                    washMode: next ? false : prev.washMode,
-                  }));
-                  if (next && tool === 'smudgeLasso') selectTool('lasso');
-                }}
-                aria-pressed={settings.eraserMode}
-                title="Global Eraser Mode"
-                className={`h-[36px] min-w-[36px] px-1 rounded-lg flex flex-col items-center justify-center gap-0.5 shrink-0 cursor-pointer transition-colors ${
-                  settings.eraserMode
-                    ? 'bg-[#d94848] text-white shadow-[0_1px_8px_rgba(217,72,72,0.5)]'
-                    : 'text-[#c9cdd9] hover:text-white hover:bg-white/10'
-                }`}
-              >
-                <Eraser className="w-3.5 h-3.5" />
-                <span className="text-[7.5px] font-medium leading-none">Erase</span>
-              </button>
-
-              {/* Animation Rig Tools when in Animation Mode */}
-              {animationMode && rigToolItems.length > 0 && (
-                <>
-                  <div className="w-px h-6 bg-[#38bdf8]/30 mx-0.5 shrink-0" aria-hidden="true" />
-                  {rigToolItems.map((rt) => {
-                    const active = tool === rt.id;
-                    return (
-                      <button
-                        key={rt.id}
-                        type="button"
-                        onClick={() => selectTool(rt.id)}
-                        title={rt.label}
-                        aria-pressed={active}
-                        className={`h-[36px] min-w-[38px] px-1 rounded-lg flex flex-col items-center justify-center gap-0.5 shrink-0 cursor-pointer transition-colors ${
-                          active
-                            ? rt.group === 'bone'
-                              ? 'bg-[#0284c7] text-white'
-                              : 'bg-[#d97706] text-white'
-                            : 'text-[#9bd5ff] hover:text-white hover:bg-white/10'
-                        }`}
-                      >
-                        <span className="scale-[0.86] flex items-center justify-center leading-none">
-                          {rt.icon}
-                        </span>
-                        <span className="text-[7.5px] font-medium leading-none whitespace-nowrap">
-                          {SHORT_LABELS[rt.id] ?? rt.label}
-                        </span>
-                      </button>
-                    );
-                  })}
-                </>
-              )}
-            </div>
-
-            {/* Pinned Right: Active Tool Settings Dropdown Button */}
-            <div className="w-px h-6 bg-white/18 mx-0.5 shrink-0" aria-hidden="true" />
-            <button
-              type="button"
-              onClick={() => {
-                if (openDropdown === 'toolSettings') {
-                  setOpenDropdown(null);
-                } else {
-                  setStudioTab(defaultTabForTool(tool, settings, animationMode));
-                  setOpenDropdown('toolSettings');
-                }
-              }}
-              aria-expanded={openDropdown === 'toolSettings'}
-              aria-label="Current Tool Settings"
-              title="Current Tool Settings"
-              className={`h-[36px] px-2 rounded-lg flex flex-col items-center justify-center gap-0.5 shrink-0 cursor-pointer transition-colors ${
-                openDropdown === 'toolSettings'
-                  ? 'bg-[#4584f3] text-white'
-                  : 'bg-white/8 text-[#e5e8f2] hover:bg-white/14'
+          ((!colorCollapsed && colorPinnedTop) || (!dynamicsCollapsed && dynamicsPinnedTop)) && (
+            <div
+              className={`w-full flex items-center justify-center gap-0.5 ${
+                row2SideBySide ? 'flex-row items-start' : 'flex-col'
               }`}
             >
-              <span className="flex items-center gap-1 leading-none">
-                <span
-                  className="w-1.5 h-1.5 rounded-full shrink-0"
-                  style={{ backgroundColor: openDropdown === 'toolSettings' ? '#ffffff' : activeCtx.accent }}
-                />
-                <ChevronDown
-                  className={`w-3 h-3 transition-transform ${openDropdown === 'toolSettings' ? 'rotate-180' : ''}`}
-                />
-              </span>
-              <span className="text-[7.5px] font-semibold leading-none whitespace-nowrap max-w-[66px] truncate">
-                {activeCategoryLabel}
-              </span>
-            </button>
-          </div>
+              {!colorCollapsed && colorPinnedTop && renderColorPanelCard(false)}
+              {!dynamicsCollapsed && dynamicsPinnedTop && renderDynamicsPanelCard(false)}
+            </div>
+          )
         )}
+
+        {/* ROW 3: ULTRA-COMPACT CATEGORIZED TOOL ICONS STRIP */}
+        {!transformActive && toolsPinnedTop && renderToolsPanelCard(false)}
 
         {/* ROW 4: Active Selection Confirm Bar */}
         {hasSelection && !transformActive && (
           <div
+            ref={selectionBarRef}
             onPointerDown={(e) => e.stopPropagation()}
             className="pointer-events-auto flex items-center gap-1 p-1 rounded-xl bg-[#16161b]/92 backdrop-blur-md border border-white/15 shadow-[0_8px_24px_rgba(0,0,0,0.65)] max-w-full overflow-x-auto studio-scroll"
           >
@@ -1449,10 +4074,12 @@ export const PhoneStudioHud: React.FC<PhoneStudioHudProps> = ({
             </button>
           </div>
         )}
+        </div>
         {/* UNIFIED DROPDOWN SLOT: Strictly below Rows 1–4, zero overlap with bars & phone system UI */}
         {openDropdown && (
           <div
-            className={`pointer-events-none w-full flex-1 min-h-0 flex flex-col pt-0.5 ${
+            ref={openDropdownSlotRef}
+            className={`pointer-events-none relative z-50 w-full flex-1 min-h-0 flex flex-col pt-0.5 ${
               openDropdown === 'menu'
                 ? 'items-start'
                 : openDropdown === 'studio'
@@ -2013,6 +4640,26 @@ export const PhoneStudioHud: React.FC<PhoneStudioHudProps> = ({
                   <FilePlus2 className="w-3.5 h-3.5 text-[#b4b9c8]" />
                   <span>New</span>
                 </button>
+                {onOpenResizeCanvas && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setOpenDropdown(null);
+                      onOpenResizeCanvas();
+                    }}
+                    className={`w-full h-[34px] px-2.5 rounded-xl flex items-center justify-between gap-2 text-[11px] font-medium cursor-pointer text-left ${
+                      liveResizeActive
+                        ? 'bg-[#4584f3]/20 text-white'
+                        : 'text-[#eceef2] hover:bg-white/10'
+                    }`}
+                  >
+                    <span className="flex items-center gap-2">
+                      <Maximize2 className={`w-3.5 h-3.5 ${liveResizeActive ? 'text-[#8ab4ff]' : 'text-[#b4b9c8]'}`} />
+                      <span>Resize Canvas</span>
+                    </span>
+                    {liveResizeActive && <Check className="w-3.5 h-3.5 text-[#8ab4ff]" />}
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => {
@@ -2099,6 +4746,32 @@ export const PhoneStudioHud: React.FC<PhoneStudioHudProps> = ({
                 >
                   <EyeOff className="w-3.5 h-3.5 text-[#b4b9c8]" />
                   <span>Hide UI</span>
+                </button>
+                <div className="my-1 h-px bg-white/10" />
+                <div className="px-2.5 pt-0.5 pb-1 text-[9px] font-semibold uppercase tracking-wider text-[#8e93a4]">
+                  UI Settings
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setMagneticEnabled((prev) => !prev)}
+                  aria-pressed={magneticEnabled}
+                  className={`w-full h-[34px] px-2.5 rounded-xl flex items-center justify-between text-[11px] font-medium cursor-pointer transition-colors ${
+                    magneticEnabled
+                      ? 'bg-[#4584f3]/20 text-[#dbeafe] hover:bg-[#4584f3]/30'
+                      : 'text-[#eceef2] hover:bg-white/10'
+                  }`}
+                >
+                  <span className="inline-flex items-center gap-2">
+                    <Magnet className={`w-3.5 h-3.5 ${magneticEnabled ? 'text-[#60a5fa]' : 'text-[#8e93a4]'}`} />
+                    <span>Magnetic Panels</span>
+                  </span>
+                  <span
+                    className={`text-[9.5px] font-semibold ${
+                      magneticEnabled ? 'text-[#93c5fd]' : 'text-[#8e93a4]'
+                    }`}
+                  >
+                    {magneticEnabled ? 'On' : 'Off'}
+                  </span>
                 </button>
                 <div className="my-1 h-px bg-white/10" />
                 <button
@@ -2401,6 +5074,15 @@ export const PhoneStudioHud: React.FC<PhoneStudioHudProps> = ({
           {settings.eraserMode ? 'Erasing...' : 'Painting...'}
         </div>
       )}
+
+      {/* Floating Color Panel */}
+      {!transformActive && !colorCollapsed && !colorPinnedTop && renderColorPanelCard(true)}
+
+      {/* Floating Wet/Temp Dynamics Panel */}
+      {!transformActive && !dynamicsCollapsed && !dynamicsPinnedTop && renderDynamicsPanelCard(true)}
+
+      {/* Floating Tools Panel (morphs Horizontal <-> Vertical when scaled inward/outward) */}
+      {!transformActive && !toolsPinnedTop && renderToolsPanelCard(true)}
     </div>
   );
 };

@@ -946,15 +946,16 @@ export function App() {
   const [showAllToolSettings, setShowAllToolSettings] = useState(false);
   const [grayscalePreview, setGrayscalePreview] = useState(false);
 
-  const { mode: layoutMode } = useViewportLayout();
+  const { mode: layoutMode, isLandscape: viewportIsLandscape } = useViewportLayout();
   const isPhonePortrait = layoutMode === 'phone-portrait';
   const isPhoneLandscape = layoutMode === 'phone-landscape';
-  const isTabletDesktop = layoutMode === 'tablet-desktop';
+  const isTabletDesktop: boolean = false;
 
   const isPhotoshopHost = detectPhotoshopHost() !== null;
-  const isPhoneUi = (isPhonePortrait || isPhoneLandscape) && !isPhotoshopHost;
+  const isPhoneUi = !isPhotoshopHost;
   const [phoneCanvasFocus, setPhoneCanvasFocus] = useState(false);
   const [phoneQuickToolsOpen, setPhoneQuickToolsOpen] = useState(false);
+  const [topChromeInset, setTopChromeInset] = useState(0);
   const [psCanvasMinimized, setPsCanvasMinimized] = useState(false);
   const [psToolsCollapsed, setPsToolsCollapsed] = useState(false);
   const isPsCanvasMinimized = isPhotoshopHost && psCanvasMinimized;
@@ -996,6 +997,14 @@ export function App() {
   }, []);
 
   const [newCanvasOpen, setNewCanvasOpen] = useState(false);
+  const [resizeCanvasOpen, setResizeCanvasOpen] = useState(false);
+  const [liveResizeActive, setLiveResizeActive] = useState(false);
+  const [resizeW, setResizeW] = useState<string>(() => String(docSize.w));
+  const [resizeH, setResizeH] = useState<string>(() => String(docSize.h));
+  const [resizeKeepAspect, setResizeKeepAspect] = useState(true);
+  const [resizeMode, setResizeMode] = useState<'scale' | 'canvas'>('canvas');
+  const [resizeAnchor, setResizeAnchor] = useState<'tl' | 'tc' | 'tr' | 'ml' | 'mc' | 'mr' | 'bl' | 'bc' | 'br'>('mc');
+  const resizeRatioRef = useRef<number>(docSize.w / Math.max(1, docSize.h));
   const [showIOSGuide, setShowIOSGuide] = useState(false);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [shortcuts, setShortcuts] = useState<ShortcutMap>(loadInitialShortcuts);
@@ -1318,6 +1327,38 @@ export function App() {
   }
 
   const [tiltStatusNote, setTiltStatusNote] = useState<string | null>(null);
+  const lampPosRafRef = useRef<number | null>(null);
+  const lampPosPendingRef = useRef<{ lx: number; ly: number; enableWet: boolean } | null>(null);
+  const scheduleLampPosition = useCallback((lx: number, ly: number, enableWet = false) => {
+    lampPosPendingRef.current = { lx, ly, enableWet };
+    if (lampPosRafRef.current !== null) return;
+    lampPosRafRef.current = requestAnimationFrame(() => {
+      lampPosRafRef.current = null;
+      const next = lampPosPendingRef.current;
+      if (!next) return;
+      const angleDeg = clamp(
+        Math.round((Math.atan2(next.lx - 50, 50 - next.ly) * 180) / Math.PI),
+        -90,
+        90
+      );
+      setSettings((prev) => ({
+        ...prev,
+        ...(next.enableWet ? { canvasWetLook: true } : null),
+        canvasWetLightX: next.lx,
+        canvasWetLightY: next.ly,
+        canvasWetAngle: angleDeg,
+      }));
+    });
+  }, []);
+  useEffect(() => {
+    return () => {
+      if (lampPosRafRef.current !== null) {
+        cancelAnimationFrame(lampPosRafRef.current);
+        lampPosRafRef.current = null;
+      }
+    };
+  }, []);
+
   const handleGyroLightChange = useCallback((lx: number, ly: number, angleDeg: number) => {
     setSettings((prev) => ({
       ...prev,
@@ -1555,13 +1596,20 @@ export function App() {
           await refreshSketchbookIndex();
           if (!opts?.silent) {
             setLibrarySavingState('saved');
+            if (opts?.force) {
+              flashPenStatus(`Saved "${title}"`);
+            }
             window.setTimeout(() => {
               setLibrarySavingState((s) => (s === 'saved' ? 'idle' : s));
             }, 1600);
           }
           return docId;
-        } catch {
-          if (!opts?.silent) setLibrarySavingState('idle');
+        } catch (err) {
+          console.error('Sketchbook save failed:', err);
+          if (!opts?.silent) {
+            setLibrarySavingState('idle');
+            flashPenStatus('Save failed — storage full or unavailable');
+          }
           return null;
         } finally {
           saveInFlightRef.current = null;
@@ -1570,7 +1618,7 @@ export function App() {
       saveInFlightRef.current = run;
       return run;
     },
-    [refreshSketchbookIndex]
+    [refreshSketchbookIndex, flashPenStatus]
   );
 
   const scheduleAutoSave = useCallback(() => {
@@ -1587,12 +1635,31 @@ export function App() {
   }, [saveCurrentDocToLibrary]);
 
   useEffect(() => {
+    const flushUnsaved = () => {
+      if (detectPhotoshopHost() !== null) return;
+      if (docDirtyRef.current) {
+        if (autoSaveTimerRef.current !== null) {
+          window.clearTimeout(autoSaveTimerRef.current);
+          autoSaveTimerRef.current = null;
+        }
+        void saveCurrentDocToLibrary({ silent: true });
+      }
+    };
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') {
+        flushUnsaved();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    window.addEventListener('pagehide', flushUnsaved);
     return () => {
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      window.removeEventListener('pagehide', flushUnsaved);
       if (autoSaveTimerRef.current !== null) {
         window.clearTimeout(autoSaveTimerRef.current);
       }
     };
-  }, []);
+  }, [saveCurrentDocToLibrary]);
 
   const bumpThumbVersion = useCallback(() => {
     const next = layerThumbVersionRef.current + 1;
@@ -2217,6 +2284,14 @@ export function App() {
           setNewCanvasOpen(false);
           return;
         }
+        if (resizeCanvasOpen) {
+          setResizeCanvasOpen(false);
+          return;
+        }
+        if (liveResizeActive) {
+          setLiveResizeActive(false);
+          return;
+        }
         if (showIOSGuide) {
           setShowIOSGuide(false);
           return;
@@ -2249,7 +2324,7 @@ export function App() {
         return;
       }
 
-      if (shortcutsOpen || newCanvasOpen || showIOSGuide) return;
+      if (shortcutsOpen || newCanvasOpen || resizeCanvasOpen || showIOSGuide) return;
 
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'z') {
         e.preventDefault();
@@ -2683,6 +2758,8 @@ export function App() {
     shortcutsOpen,
     mixTrayVisible,
     newCanvasOpen,
+    resizeCanvasOpen,
+    liveResizeActive,
     showIOSGuide,
     activeTuningPopover,
     tapeSubAction,
@@ -4813,9 +4890,214 @@ export function App() {
     requestAnimationFrame(() => canvasRef.current?.fitToScreen());
   };
 
+  const openResizeCanvas = useCallback(() => {
+    const cur = docSizeRef.current;
+    setResizeW(String(cur.w));
+    setResizeH(String(cur.h));
+    resizeRatioRef.current = cur.w / Math.max(1, cur.h);
+    setResizeCanvasOpen(true);
+  }, []);
+
+  const toggleLiveResize = useCallback(() => {
+    setLiveResizeActive((prev) => {
+      const next = !prev;
+      if (next) {
+        setTransformSession(null);
+        requestAnimationFrame(() => canvasRef.current?.fitToScreen());
+      }
+      return next;
+    });
+  }, []);
+
+  const handleResizeCanvas = (
+    rawW: number,
+    rawH: number,
+    mode: 'scale' | 'canvas',
+    anchor: 'tl' | 'tc' | 'tr' | 'ml' | 'mc' | 'mr' | 'bl' | 'bc' | 'br' = 'mc'
+  ) => {
+    const newW = clamp(Math.round(rawW), 64, 4096);
+    const newH = clamp(Math.round(rawH), 64, 4096);
+    const oldW = docSizeRef.current.w;
+    const oldH = docSizeRef.current.h;
+    if (newW === oldW && newH === oldH) {
+      setResizeCanvasOpen(false);
+      return;
+    }
+
+    const col = anchor[1];
+    const row = anchor[0];
+    const dx =
+      col === 'l' ? 0 : col === 'r' ? newW - oldW : Math.round((newW - oldW) / 2);
+    const dy =
+      row === 't' ? 0 : row === 'b' ? newH - oldH : Math.round((newH - oldH) / 2);
+    const sx = newW / Math.max(1, oldW);
+    const sy = newH / Math.max(1, oldH);
+
+    const drawResized = (src: HTMLCanvasElement, targetW: number, targetH: number, ox: number, oy: number) => {
+      const next = createOffscreenCanvas(targetW, targetH);
+      const nctx = next.getContext('2d');
+      if (nctx) {
+        if (mode === 'scale') {
+          nctx.imageSmoothingEnabled = true;
+          nctx.imageSmoothingQuality = 'high';
+          nctx.drawImage(src, 0, 0, targetW, targetH);
+        } else {
+          nctx.drawImage(src, ox, oy);
+        }
+      }
+      return next;
+    };
+
+    const transformPuppetShapes = (shapes: PuppetShape[]) => {
+      if (shapes.length === 0) return shapes;
+      if (mode === 'scale') {
+        return shapes.map((s) => {
+          const nw = Math.max(1, Math.round(s.w * sx));
+          const nh = Math.max(1, Math.round(s.h * sy));
+          return {
+            ...s,
+            ox: s.ox * sx,
+            oy: s.oy * sy,
+            w: nw,
+            h: nh,
+            srcCanvas: drawResized(s.srcCanvas, nw, nh, 0, 0),
+            underCanvas: drawResized(s.underCanvas, nw, nh, 0, 0),
+            controlPoints: s.controlPoints.map((p) => ({ x: p.x * sx, y: p.y * sy })),
+            restOx: s.restOx !== undefined ? s.restOx * sx : undefined,
+            restOy: s.restOy !== undefined ? s.restOy * sy : undefined,
+            restSrcCanvas: s.restSrcCanvas ? drawResized(s.restSrcCanvas, nw, nh, 0, 0) : undefined,
+            restBaseLayerCanvas: s.restBaseLayerCanvas
+              ? drawResized(s.restBaseLayerCanvas, newW, newH, 0, 0)
+              : undefined,
+            restControlPoints: s.restControlPoints?.map((p) => ({ x: p.x * sx, y: p.y * sy })),
+          };
+        });
+      }
+      return shapes
+        .map((s) => ({
+          ...s,
+          ox: s.ox + dx,
+          oy: s.oy + dy,
+          controlPoints: s.controlPoints.map((p) => ({ x: p.x + dx, y: p.y + dy })),
+          restOx: s.restOx !== undefined ? s.restOx + dx : undefined,
+          restOy: s.restOy !== undefined ? s.restOy + dy : undefined,
+          restBaseLayerCanvas: s.restBaseLayerCanvas
+            ? drawResized(s.restBaseLayerCanvas, newW, newH, dx, dy)
+            : undefined,
+          restControlPoints: s.restControlPoints?.map((p) => ({ x: p.x + dx, y: p.y + dy })),
+        }))
+        .filter((s) => s.ox + s.w > 0 && s.oy + s.h > 0 && s.ox < newW && s.oy < newH);
+    };
+
+    const transformTapeStrips = (strips: typeof tapeStripsRef.current) => {
+      if (strips.length === 0) return strips;
+      if (mode === 'scale') {
+        return strips.map((s) => ({
+          ...s,
+          points: s.points.map((p) => ({ x: p.x * sx, y: p.y * sy })),
+        }));
+      }
+      return strips.map((s) => ({
+        ...s,
+        points: s.points.map((p) => ({ x: p.x + dx, y: p.y + dy })),
+      }));
+    };
+
+    pushUndo();
+    docEpochRef.current++;
+
+    const oldActiveMap = layerCanvasesRef.current;
+    const nextMap = new Map<string, HTMLCanvasElement>();
+    for (const l of layersRef.current) {
+      const oldCanvas = oldActiveMap.get(l.id);
+      nextMap.set(l.id, oldCanvas ? drawResized(oldCanvas, newW, newH, dx, dy) : createOffscreenCanvas(newW, newH));
+    }
+    layerCanvasesRef.current = nextMap;
+
+    const nextPuppetShapes = transformPuppetShapes(puppetShapesRef.current);
+    puppetShapesRef.current = nextPuppetShapes;
+    setPuppetShapes(nextPuppetShapes);
+
+    const nextTapeStrips = transformTapeStrips(tapeStripsRef.current);
+    tapeStripsRef.current = nextTapeStrips;
+    tapeMaskRef.current = null;
+    setTapeStrips(nextTapeStrips);
+
+    if (animationModeRef.current && animTracksRef.current.length > 0) {
+      const seenCanvases = new WeakMap<HTMLCanvasElement, HTMLCanvasElement>();
+      const resizeCached = (src: HTMLCanvasElement) => {
+        const hit = seenCanvases.get(src);
+        if (hit) return hit;
+        const resized = drawResized(src, newW, newH, dx, dy);
+        seenCanvases.set(src, resized);
+        return resized;
+      };
+      const nextTracks = animTracksRef.current.map((track) => ({
+        ...track,
+        frames: track.frames.map((frame) => {
+          if (frame.canvases === oldActiveMap) {
+            return {
+              ...frame,
+              canvases: nextMap,
+              puppetShapes: nextPuppetShapes,
+              tapeStrips: nextTapeStrips,
+              flatCanvas: null,
+              thumbUrl: null,
+              dirtyFlat: true,
+            };
+          }
+          if (frame.isBlankCel || frame.isHeldExposure) {
+            return {
+              ...frame,
+              flatCanvas: null,
+              thumbUrl: null,
+              dirtyFlat: true,
+            };
+          }
+          const resizedFrameMap = new Map<string, HTMLCanvasElement>();
+          frame.canvases.forEach((canvasEl, layerId) => {
+            resizedFrameMap.set(layerId, resizeCached(canvasEl));
+          });
+          return {
+            ...frame,
+            canvases: resizedFrameMap,
+            puppetShapes: transformPuppetShapes(frame.puppetShapes),
+            tapeStrips: transformTapeStrips(frame.tapeStrips),
+            flatCanvas: null,
+            thumbUrl: null,
+            dirtyFlat: true,
+          };
+        }),
+      }));
+      animTracksRef.current = nextTracks;
+      setAnimTracks(nextTracks);
+      const activeTrack =
+        nextTracks.find((t) => t.id === activeAnimTrackIdRef.current) ?? nextTracks[0];
+      if (activeTrack) {
+        animFramesRef.current = activeTrack.frames;
+        setAnimFrames(activeTrack.frames);
+      }
+      setAnimTrackVersion((v) => v + 1);
+      setOnionSkins([]);
+      setOnionSkinVersion((v) => v + 1);
+    }
+
+    docSizeRef.current = { w: newW, h: newH };
+    setDocSize({ w: newW, h: newH });
+    setSelection(null);
+    setTransformSession(null);
+    setPuppetSession(null);
+    setResizeCanvasOpen(false);
+    bumpThumbVersion();
+    docDirtyRef.current = true;
+    flashPenStatus(`Canvas ${newW} × ${newH}`);
+    requestAnimationFrame(() => canvasRef.current?.fitToScreen());
+  };
+
   const handleExportPng = () => {
     const activeLayerMeta = layers.find((l) => l.id === activeLayerId);
-    if (detectPhotoshopHost() === 'uxp') {
+    const host = detectPhotoshopHost();
+    if (host === 'uxp') {
       const flat = canvasRef.current?.exportFlattenedRgba();
       if (
         flat &&
@@ -4830,19 +5112,72 @@ export function App() {
         return;
       }
     }
-    const dataUrl = canvasRef.current?.exportFlattenedPng();
-    if (!dataUrl) return;
-    if (postExportToPhotoshopHost(dataUrl, docSize.w, docSize.h, activeLayerMeta?.name || 'Gouache Layer')) {
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+    const filename = `gouache-studio-${docSize.w}x${docSize.h}-${stamp}.png`;
+
+    if (host !== null || (typeof window !== 'undefined' && typeof window.AndroidExportBridge?.savePng === 'function')) {
+      const dataUrl = canvasRef.current?.exportFlattenedPng();
+      if (!dataUrl) {
+        flashPenStatus('Export failed — canvas unavailable');
+        return;
+      }
+      if (postExportToPhotoshopHost(dataUrl, docSize.w, docSize.h, activeLayerMeta?.name || 'Gouache Layer')) {
+        return;
+      }
+      if (trySavePngToAndroidBridge(dataUrl, filename)) {
+        return;
+      }
+      const a = document.createElement('a');
+      a.href = dataUrl;
+      a.download = filename;
+      a.style.display = 'none';
+      document.body.appendChild(a);
+      a.click();
+      window.setTimeout(() => a.remove(), 250);
+      flashPenStatus(`Exported ${filename}`);
       return;
     }
-    const filename = `gouache-studio-${docSize.w}x${docSize.h}.png`;
-    if (trySavePngToAndroidBridge(dataUrl, filename)) {
+
+    const triggerBlobDownload = (blob: Blob) => {
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      a.rel = 'noopener';
+      a.style.display = 'none';
+      document.body.appendChild(a);
+      a.click();
+      window.setTimeout(() => {
+        a.remove();
+        URL.revokeObjectURL(url);
+      }, 60_000);
+      flashPenStatus(`Exported ${filename}`);
+    };
+
+    const blobPromise = canvasRef.current?.exportFlattenedBlob();
+    if (!blobPromise) {
+      flashPenStatus('Export failed — canvas unavailable');
       return;
     }
-    const a = document.createElement('a');
-    a.href = dataUrl;
-    a.download = filename;
-    a.click();
+    void blobPromise.then((blob) => {
+      if (blob) {
+        triggerBlobDownload(blob);
+        return;
+      }
+      const dataUrl = canvasRef.current?.exportFlattenedPng();
+      if (!dataUrl) {
+        flashPenStatus('Export failed — could not encode PNG');
+        return;
+      }
+      const a = document.createElement('a');
+      a.href = dataUrl;
+      a.download = filename;
+      a.style.display = 'none';
+      document.body.appendChild(a);
+      a.click();
+      window.setTimeout(() => a.remove(), 250);
+      flashPenStatus(`Exported ${filename}`);
+    });
   };
 
   useEffect(() => {
@@ -11949,17 +12284,7 @@ export function App() {
                   y={settings.canvasWetLightY}
                   onChange={(lx, ly) => {
                     recalibrateTilt(lx, ly);
-                    setSettings((prev) => ({
-                      ...prev,
-                      canvasWetLook: true,
-                      canvasWetLightX: lx,
-                      canvasWetLightY: ly,
-                      canvasWetAngle: clamp(
-                        Math.round((Math.atan2(lx - 50, 50 - ly) * 180) / Math.PI),
-                        -90,
-                        90
-                      ),
-                    }));
+                    scheduleLampPosition(lx, ly, true);
                   }}
                 />
                 <SliderControl
@@ -14465,6 +14790,24 @@ export function App() {
               </button>
               <button
                 type="button"
+                onClick={toggleLiveResize}
+                aria-pressed={liveResizeActive}
+                title={
+                  liveResizeActive
+                    ? 'Exit Live Canvas Resize'
+                    : `Live Resize Canvas (${docSize.w} × ${docSize.h})`
+                }
+                aria-label="Toggle Live Canvas Resize"
+                className={`w-[24px] h-[24px] rounded-md inline-flex items-center justify-center cursor-pointer transition-colors ${
+                  liveResizeActive
+                    ? 'bg-[#4584f3] text-white'
+                    : 'bg-[#22222a] hover:bg-[#2d2e3a] text-[#d4d6de] hover:text-white'
+                }`}
+              >
+                <Maximize2 className="w-3 h-3" />
+              </button>
+              <button
+                type="button"
                 onClick={handleClearCanvas}
                 title="Clear Canvas (Undoable)"
                 aria-label="Clear Canvas"
@@ -15574,6 +15917,26 @@ export function App() {
                 >
                   <FilePlus2 className="w-3.5 h-3.5" />
                   {!isPhotoshopHost && !isPhoneUi && <span className="hidden sm:inline">New</span>}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={toggleLiveResize}
+                  aria-pressed={liveResizeActive}
+                  title={
+                    liveResizeActive
+                      ? 'Exit Live Canvas Resize'
+                      : `Live Resize Canvas (${docSize.w} × ${docSize.h})`
+                  }
+                  aria-label="Toggle Live Canvas Resize"
+                  className={`${isPhotoshopHost || isPhoneUi ? 'w-[24px] h-[24px]' : 'h-[28px] px-2'} rounded-md inline-flex items-center justify-center gap-1 text-[11px] font-medium cursor-pointer transition-colors ${
+                    liveResizeActive
+                      ? 'bg-[#4584f3] text-white'
+                      : 'bg-[#22222a] hover:bg-[#2c2c36] text-[#d4d6de] hover:text-white'
+                  }`}
+                >
+                  <Maximize2 className="w-3.5 h-3.5" />
+                  {!isPhotoshopHost && !isPhoneUi && <span className="hidden sm:inline">Resize</span>}
                 </button>
 
                 <button
@@ -16943,6 +17306,14 @@ export function App() {
               : 'relative flex-1 min-w-0 min-h-0 flex'
           }
         >
+          <div
+            style={
+              isPhoneUi && !phoneCanvasFocus && topChromeInset > 0
+                ? { paddingTop: `${topChromeInset}px` }
+                : undefined
+            }
+            className="relative flex-1 min-w-0 min-h-0 flex bg-[#101014]"
+          >
           <PaintCanvas
             ref={canvasRef}
             docW={docSize.w}
@@ -17063,12 +17434,19 @@ export function App() {
             onPuppetDragEnd={handlePuppetDragEnd}
             animTrackOverlays={animationMode && !isPhotoshopHost ? animTrackOverlays : undefined}
             animTrackVersion={animTrackVersion}
+            liveResizeActive={liveResizeActive}
+            liveResizeMode={resizeMode}
+            onLiveResizeModeChange={setResizeMode}
+            onCommitLiveResize={(w, h, mode, anchor) => handleResizeCanvas(w, h, mode, anchor)}
+            onOpenResizeModal={openResizeCanvas}
+            onCloseLiveResize={() => setLiveResizeActive(false)}
           />
+          </div>
 
           {/* Compact ArtRage-inspired Floating Phone HUD: Full-screen canvas, visible Lasso/Brush & Hue/Sat wheel, all else in dropdowns */}
           {isPhoneUi && (
             <PhoneStudioHud
-              isLandscape={isPhoneLandscape}
+              isLandscape={viewportIsLandscape}
               hudHidden={phoneCanvasFocus}
               onToggleHudHidden={togglePhoneCanvasFocus}
               tool={tool}
@@ -17120,6 +17498,8 @@ export function App() {
               onSaveToLibrary={() => void saveCurrentDocToLibrary({ force: true })}
               savingState={librarySavingState}
               onOpenNewCanvas={() => setNewCanvasOpen(true)}
+              onOpenResizeCanvas={toggleLiveResize}
+              liveResizeActive={liveResizeActive}
               onClearCanvas={handleClearCanvas}
               onExportPng={handleExportPng}
               onOpenShortcuts={() => setShortcutsOpen(true)}
@@ -17147,6 +17527,7 @@ export function App() {
               onCopySelection={handleCopyShape}
               onClearSelection={() => setSelection(null)}
               isOnline={isOnline}
+              onTopChromeInsetChange={setTopChromeInset}
             />
           )}
 
@@ -18201,16 +18582,7 @@ export function App() {
                   y={settings.canvasWetLightY}
                   onChange={(lx, ly) => {
                     recalibrateTilt(lx, ly);
-                    setSettings((prev) => ({
-                      ...prev,
-                      canvasWetLightX: lx,
-                      canvasWetLightY: ly,
-                      canvasWetAngle: clamp(
-                        Math.round((Math.atan2(lx - 50, 50 - ly) * 180) / Math.PI),
-                        -90,
-                        90
-                      ),
-                    }));
+                    scheduleLampPosition(lx, ly, false);
                   }}
                 />
                 <SliderControl
@@ -20189,6 +20561,242 @@ export function App() {
               ))}
             </div>
           </div>
+        </div>
+      )}
+
+      {/* Resize Canvas Modal */}
+      {resizeCanvasOpen && (
+        <div
+          style={{
+            paddingTop: 'max(16px, env(safe-area-inset-top, 0px))',
+            paddingBottom: 'max(16px, env(safe-area-inset-bottom, 0px))',
+            paddingLeft: 'max(16px, env(safe-area-inset-left, 0px))',
+            paddingRight: 'max(16px, env(safe-area-inset-right, 0px))',
+          }}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/65"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setResizeCanvasOpen(false);
+          }}
+        >
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              const parsedW = parseInt(resizeW, 10);
+              const parsedH = parseInt(resizeH, 10);
+              if (Number.isFinite(parsedW) && Number.isFinite(parsedH)) {
+                handleResizeCanvas(parsedW, parsedH, resizeMode, resizeAnchor);
+              }
+            }}
+            className="w-full max-w-sm bg-[#1c1c22] border border-[#343440] rounded-xl p-4 shadow-2xl"
+          >
+            <div className="flex items-center justify-between mb-2">
+              <div>
+                <h2 className="text-[14px] font-semibold text-white">Resize Canvas</h2>
+                <p className="text-[10px] font-mono tabular-nums text-[#989aa6]">
+                  Current: {docSize.w} × {docSize.h} px
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setResizeCanvasOpen(false)}
+                aria-label="Close modal"
+                className="p-1 text-[#989aa6] hover:text-white cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="flex items-end gap-2 mt-3">
+              <label className="flex-1 min-w-0">
+                <span className="block text-[10px] uppercase tracking-wider text-[#989aa6] mb-1">
+                  Width (px)
+                </span>
+                <input
+                  type="number"
+                  min={64}
+                  max={4096}
+                  step={1}
+                  value={resizeW}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    setResizeW(val);
+                    const n = parseInt(val, 10);
+                    if (resizeKeepAspect && Number.isFinite(n) && n > 0) {
+                      setResizeH(String(clamp(Math.round(n / Math.max(0.05, resizeRatioRef.current)), 64, 4096)));
+                    }
+                  }}
+                  className="w-full h-9 px-2.5 rounded-lg bg-[#24242b] border border-[#343440] focus:border-[#4584f3] focus:outline-none text-[13px] font-mono tabular-nums text-white"
+                />
+              </label>
+
+              <button
+                type="button"
+                onClick={() => {
+                  const next = !resizeKeepAspect;
+                  if (next) {
+                    const curW = parseInt(resizeW, 10);
+                    const curH = parseInt(resizeH, 10);
+                    if (Number.isFinite(curW) && Number.isFinite(curH) && curW > 0 && curH > 0) {
+                      resizeRatioRef.current = curW / curH;
+                    }
+                  }
+                  setResizeKeepAspect(next);
+                }}
+                title={resizeKeepAspect ? 'Aspect ratio locked' : 'Aspect ratio unlocked'}
+                aria-label={resizeKeepAspect ? 'Unlock aspect ratio' : 'Lock aspect ratio'}
+                className={`h-9 w-9 shrink-0 rounded-lg border inline-flex items-center justify-center cursor-pointer transition-colors ${
+                  resizeKeepAspect
+                    ? 'bg-[#4584f3]/20 border-[#4584f3]/70 text-[#8ab4ff]'
+                    : 'bg-[#24242b] border-[#343440] text-[#7c7f8c] hover:text-white'
+                }`}
+              >
+                <Link2 className="w-3.5 h-3.5" />
+              </button>
+
+              <label className="flex-1 min-w-0">
+                <span className="block text-[10px] uppercase tracking-wider text-[#989aa6] mb-1">
+                  Height (px)
+                </span>
+                <input
+                  type="number"
+                  min={64}
+                  max={4096}
+                  step={1}
+                  value={resizeH}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    setResizeH(val);
+                    const n = parseInt(val, 10);
+                    if (resizeKeepAspect && Number.isFinite(n) && n > 0) {
+                      setResizeW(String(clamp(Math.round(n * resizeRatioRef.current), 64, 4096)));
+                    }
+                  }}
+                  className="w-full h-9 px-2.5 rounded-lg bg-[#24242b] border border-[#343440] focus:border-[#4584f3] focus:outline-none text-[13px] font-mono tabular-nums text-white"
+                />
+              </label>
+
+              <button
+                type="button"
+                onClick={() => {
+                  const prevW = resizeW;
+                  const prevH = resizeH;
+                  setResizeW(prevH);
+                  setResizeH(prevW);
+                  const nw = parseInt(prevH, 10);
+                  const nh = parseInt(prevW, 10);
+                  if (Number.isFinite(nw) && Number.isFinite(nh) && nw > 0 && nh > 0) {
+                    resizeRatioRef.current = nw / nh;
+                  }
+                }}
+                title="Swap width and height"
+                aria-label="Swap width and height"
+                className="h-9 w-9 shrink-0 rounded-lg bg-[#24242b] hover:bg-[#2e2e38] border border-[#343440] text-[#c7cad4] hover:text-white inline-flex items-center justify-center cursor-pointer transition-colors"
+              >
+                <ArrowLeftRight className="w-3.5 h-3.5" />
+              </button>
+            </div>
+
+            <div className="grid grid-cols-2 gap-1.5 mt-3">
+              <button
+                type="button"
+                onClick={() => setResizeMode('scale')}
+                className={`h-8 rounded-lg border text-[11px] font-medium cursor-pointer transition-colors ${
+                  resizeMode === 'scale'
+                    ? 'bg-[#4584f3]/20 border-[#4584f3] text-white'
+                    : 'bg-[#24242b] border-[#343440] text-[#989aa6] hover:text-white'
+                }`}
+              >
+                Scale Artwork
+              </button>
+              <button
+                type="button"
+                onClick={() => setResizeMode('canvas')}
+                className={`h-8 rounded-lg border text-[11px] font-medium cursor-pointer transition-colors ${
+                  resizeMode === 'canvas'
+                    ? 'bg-[#4584f3]/20 border-[#4584f3] text-white'
+                    : 'bg-[#24242b] border-[#343440] text-[#989aa6] hover:text-white'
+                }`}
+              >
+                Resize Bounds
+              </button>
+            </div>
+
+            {resizeMode === 'canvas' && (
+              <div className="mt-2.5 flex items-center justify-between gap-3 rounded-lg bg-[#24242b] border border-[#343440] px-3 py-2">
+                <div className="text-[11px] text-[#b4b9c8]">
+                  <div className="font-medium text-white">Anchor Artwork</div>
+                  <div className="text-[10px] text-[#8f93a0]">Keeps pixels at 1:1 scale</div>
+                </div>
+                <div className="grid grid-cols-3 gap-1">
+                  {(['tl', 'tc', 'tr', 'ml', 'mc', 'mr', 'bl', 'bc', 'br'] as const).map((pos) => (
+                    <button
+                      key={pos}
+                      type="button"
+                      onClick={() => setResizeAnchor(pos)}
+                      aria-label={`Anchor ${pos}`}
+                      className={`w-5 h-5 rounded border flex items-center justify-center cursor-pointer transition-colors ${
+                        resizeAnchor === pos
+                          ? 'bg-[#4584f3] border-[#4584f3]'
+                          : 'bg-[#1c1c22] border-[#3a3a48] hover:border-[#6a6f82]'
+                      }`}
+                    >
+                      <span
+                        className={`w-1.5 h-1.5 rounded-full ${
+                          resizeAnchor === pos ? 'bg-white' : 'bg-[#6c7080]'
+                        }`}
+                      />
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            <div className="mt-3">
+              <div className="text-[10px] uppercase tracking-wider text-[#989aa6] mb-1.5">
+                Quick Presets
+              </div>
+              <div className="grid grid-cols-2 gap-1.5">
+                {CANVAS_SIZES.map((sz) => (
+                  <button
+                    key={sz.label}
+                    type="button"
+                    onClick={() => {
+                      setResizeW(String(sz.w));
+                      setResizeH(String(sz.h));
+                      resizeRatioRef.current = sz.w / Math.max(1, sz.h);
+                    }}
+                    className={`px-2 py-1.5 rounded-lg border text-left cursor-pointer transition-colors ${
+                      parseInt(resizeW, 10) === sz.w && parseInt(resizeH, 10) === sz.h
+                        ? 'bg-[#4584f3]/20 border-[#4584f3]/80 text-white'
+                        : 'bg-[#24242b] hover:bg-[#2e2e38] border-[#343440]'
+                    }`}
+                  >
+                    <div className="text-[11px] font-medium text-white leading-tight">{sz.label}</div>
+                    <div className="text-[9.5px] font-mono tabular-nums text-[#989aa6]">
+                      {sz.w} × {sz.h}
+                    </div>
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="flex items-center justify-end gap-2 mt-4">
+              <button
+                type="button"
+                onClick={() => setResizeCanvasOpen(false)}
+                className="h-9 px-3.5 rounded-lg bg-[#24242b] hover:bg-[#2e2e38] border border-[#343440] text-[12px] font-medium text-[#c7cad4] hover:text-white cursor-pointer transition-colors"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                className="h-9 px-4 rounded-lg bg-[#4584f3] hover:bg-[#5792fa] text-[12px] font-semibold text-white cursor-pointer transition-colors inline-flex items-center gap-1.5"
+              >
+                <Check className="w-3.5 h-3.5" />
+                Resize
+              </button>
+            </div>
+          </form>
         </div>
       )}
 

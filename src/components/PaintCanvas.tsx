@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useImperativeHandle, useRef, useState } from 'react';
+import { Check, SlidersHorizontal } from 'lucide-react';
 import {
   ActiveSelection,
   BrushSettings,
@@ -110,6 +111,7 @@ export interface PaintCanvasHandle {
   setZoom: (nextScale: number) => void;
   zoomBy: (factor: number) => void;
   exportFlattenedPng: () => string | null;
+  exportFlattenedBlob: () => Promise<Blob | null>;
   exportFlattenedRgba: () => { data: Uint8ClampedArray; width: number; height: number } | null;
   samplePaintRegion: (ox: number, oy: number, W: number, H: number) => Uint8ClampedArray | null;
   paintPlaybackFrame: (frameCanvas: HTMLCanvasElement) => void;
@@ -192,6 +194,17 @@ interface PaintCanvasProps {
   animTrackOverlays?: AnimTrackOverlay[];
   animTrackVersion?: number;
   grayscalePreview?: boolean;
+  liveResizeActive?: boolean;
+  liveResizeMode?: 'scale' | 'canvas';
+  onLiveResizeModeChange?: (mode: 'scale' | 'canvas') => void;
+  onCommitLiveResize?: (
+    w: number,
+    h: number,
+    mode: 'scale' | 'canvas',
+    anchor: 'tl' | 'tc' | 'tr' | 'ml' | 'mc' | 'mr' | 'bl' | 'bc' | 'br'
+  ) => void;
+  onOpenResizeModal?: () => void;
+  onCloseLiveResize?: () => void;
 }
 
 const EMPTY_TAPE_STRIPS: MaskingTapeStrip[] = [];
@@ -277,6 +290,12 @@ export const PaintCanvas = React.forwardRef<PaintCanvasHandle, PaintCanvasProps>
       animTrackOverlays = EMPTY_TRACK_OVERLAYS,
       animTrackVersion = 0,
       grayscalePreview = false,
+      liveResizeActive = false,
+      liveResizeMode = 'canvas',
+      onLiveResizeModeChange,
+      onCommitLiveResize,
+      onOpenResizeModal,
+      onCloseLiveResize,
     },
     ref
   ) => {
@@ -290,6 +309,24 @@ export const PaintCanvas = React.forwardRef<PaintCanvasHandle, PaintCanvasProps>
     const pendingFallbackTimerRef = useRef<number | null>(null);
     const isRenderingRef = useRef<boolean>(isRendering);
     isRenderingRef.current = isRendering;
+    const liveResizeDragRef = useRef<{
+      handle: 't' | 'b' | 'l' | 'r' | 'tl' | 'tr' | 'bl' | 'br';
+      startClientX: number;
+      startClientY: number;
+      startW: number;
+      startH: number;
+      curX: number;
+      curY: number;
+      curW: number;
+      curH: number;
+    } | null>(null);
+    const [liveResizeDraft, setLiveResizeDraft] = useState<{
+      handle: 't' | 'b' | 'l' | 'r' | 'tl' | 'tr' | 'bl' | 'br';
+      x: number;
+      y: number;
+      w: number;
+      h: number;
+    } | null>(null);
     const stampSpriteRef = useRef<{ key: string; canvas: HTMLCanvasElement } | null>(null);
     const scratchCanvasRef = useRef<HTMLCanvasElement | null>(null);
     const onionSkinCacheRef = useRef<{
@@ -332,6 +369,7 @@ export const PaintCanvas = React.forwardRef<PaintCanvasHandle, PaintCanvasProps>
       animTrackVersion: number;
     } | null>(null);
     const forceRebuildReliefRef = useRef(true);
+    const skipOnionForExportRef = useRef(false);
     const sampleRegCanvasRef = useRef<HTMLCanvasElement | null>(null);
     const sampleClipCanvasRef = useRef<HTMLCanvasElement | null>(null);
 
@@ -1368,7 +1406,7 @@ export const PaintCanvas = React.forwardRef<PaintCanvasHandle, PaintCanvasProps>
         rw: number,
         rh: number
       ) => {
-        if (isPlayingAnimation || onionSkins.length === 0 || rw <= 0 || rh <= 0) return;
+        if (skipOnionForExportRef.current || isPlayingAnimation || onionSkins.length === 0 || rw <= 0 || rh <= 0) return;
         const prepared = getPreparedOnionSkins();
         for (let sIdx = 0; sIdx < prepared.length; sIdx++) {
           const entry = prepared[sIdx];
@@ -1388,7 +1426,7 @@ export const PaintCanvas = React.forwardRef<PaintCanvasHandle, PaintCanvasProps>
         rw: number,
         rh: number
       ) => {
-        if (isPlayingAnimation || onionSkins.length === 0 || rw <= 0 || rh <= 0) return;
+        if (skipOnionForExportRef.current || isPlayingAnimation || onionSkins.length === 0 || rw <= 0 || rh <= 0) return;
         const prepared = getPreparedOnionSkins();
         for (let sIdx = 0; sIdx < prepared.length; sIdx++) {
           const entry = prepared[sIdx];
@@ -1521,7 +1559,7 @@ export const PaintCanvas = React.forwardRef<PaintCanvasHandle, PaintCanvasProps>
         const wetCanvas = wetOutCanvasRef.current;
         if (wetCanvas.width !== docW) wetCanvas.width = docW;
         if (wetCanvas.height !== docH) wetCanvas.height = docH;
-        const wctx = wetCanvas.getContext('2d', { willReadFrequently: true });
+        const wctx = wetCanvas.getContext('2d');
 
         if (patchRgba && wctx) {
           if (
@@ -1711,7 +1749,7 @@ export const PaintCanvas = React.forwardRef<PaintCanvasHandle, PaintCanvasProps>
       const wetCanvas = wetOutCanvasRef.current;
       if (wetCanvas.width !== docW) wetCanvas.width = docW;
       if (wetCanvas.height !== docH) wetCanvas.height = docH;
-      const wctx = wetCanvas.getContext('2d', { willReadFrequently: true });
+      const wctx = wetCanvas.getContext('2d');
       if (!wctx) {
         drawLayersTo(ctx);
         lastCompositedStateRef.current = {
@@ -3251,23 +3289,83 @@ export const PaintCanvas = React.forwardRef<PaintCanvasHandle, PaintCanvasProps>
             cancelAnimationFrame(compositeRafRef.current);
             compositeRafRef.current = null;
           }
-          forceRebuildReliefRef.current = true;
+          const hadOnion = onionSkins.length > 0 && !isPlayingAnimation;
+          if (hadOnion) skipOnionForExportRef.current = true;
+          try {
+            if (!reliefCacheRef.current || reliefCacheRef.current.paintVersion !== paintVersion) {
+              forceRebuildReliefRef.current = true;
+            }
+            redrawComposite();
+            return displayCanvasRef.current ? displayCanvasRef.current.toDataURL('image/png') : null;
+          } finally {
+            if (hadOnion) {
+              skipOnionForExportRef.current = false;
+              requestAnimationFrame(() => redrawComposite());
+            }
+          }
+        },
+        exportFlattenedBlob: () => {
+          if (compositeRafRef.current !== null) {
+            cancelAnimationFrame(compositeRafRef.current);
+            compositeRafRef.current = null;
+          }
+          const hadOnion = onionSkins.length > 0 && !isPlayingAnimation;
+          if (hadOnion) skipOnionForExportRef.current = true;
+          const restore = () => {
+            if (hadOnion) {
+              skipOnionForExportRef.current = false;
+              requestAnimationFrame(() => redrawComposite());
+            }
+          };
+          if (!reliefCacheRef.current || reliefCacheRef.current.paintVersion !== paintVersion) {
+            forceRebuildReliefRef.current = true;
+          }
           redrawComposite();
-          return displayCanvasRef.current ? displayCanvasRef.current.toDataURL('image/png') : null;
+          const c = displayCanvasRef.current;
+          if (!c) {
+            restore();
+            return Promise.resolve(null);
+          }
+          if (typeof c.toBlob !== 'function') {
+            restore();
+            return Promise.resolve(null);
+          }
+          return new Promise<Blob | null>((resolve) => {
+            try {
+              c.toBlob((blob) => {
+                restore();
+                resolve(blob);
+              }, 'image/png');
+            } catch {
+              restore();
+              resolve(null);
+            }
+          });
         },
         exportFlattenedRgba: () => {
           if (compositeRafRef.current !== null) {
             cancelAnimationFrame(compositeRafRef.current);
             compositeRafRef.current = null;
           }
-          forceRebuildReliefRef.current = true;
-          redrawComposite();
-          const c = displayCanvasRef.current;
-          if (!c) return null;
-          const ctx = c.getContext('2d');
-          if (!ctx) return null;
-          const img = ctx.getImageData(0, 0, c.width, c.height);
-          return { data: img.data, width: c.width, height: c.height };
+          const hadOnion = onionSkins.length > 0 && !isPlayingAnimation;
+          if (hadOnion) skipOnionForExportRef.current = true;
+          try {
+            if (!reliefCacheRef.current || reliefCacheRef.current.paintVersion !== paintVersion) {
+              forceRebuildReliefRef.current = true;
+            }
+            redrawComposite();
+            const c = displayCanvasRef.current;
+            if (!c) return null;
+            const ctx = c.getContext('2d');
+            if (!ctx) return null;
+            const img = ctx.getImageData(0, 0, c.width, c.height);
+            return { data: img.data, width: c.width, height: c.height };
+          } finally {
+            if (hadOnion) {
+              skipOnionForExportRef.current = false;
+              requestAnimationFrame(() => redrawComposite());
+            }
+          }
         },
         samplePaintRegion,
         paintPlaybackFrame: (frameCanvas: HTMLCanvasElement) => {
@@ -3285,7 +3383,7 @@ export const PaintCanvas = React.forwardRef<PaintCanvasHandle, PaintCanvasProps>
           dctx.drawImage(frameCanvas, 0, 0);
         },
       }),
-      [redrawComposite, clearPendingOverlay, fitToScreen, applyCenterZoom, samplePaintRegion, docW, docH]
+      [redrawComposite, clearPendingOverlay, fitToScreen, applyCenterZoom, samplePaintRegion, docW, docH, onionSkins.length, isPlayingAnimation, paintVersion]
     );
 
     const screenToDoc = useCallback((clientX: number, clientY: number) => {
@@ -6916,6 +7014,365 @@ export const PaintCanvas = React.forwardRef<PaintCanvasHandle, PaintCanvasProps>
             className="block w-full h-full overflow-visible"
           />
         </div>
+
+        {/* Live Edge Canvas Resize Controls (active whenever the Resize toggle is ON) */}
+        {liveResizeActive && !transformSession && (() => {
+          const rx = liveResizeDraft ? liveResizeDraft.x : 0;
+          const ry = liveResizeDraft ? liveResizeDraft.y : 0;
+          const rw = liveResizeDraft ? liveResizeDraft.w : docW;
+          const rh = liveResizeDraft ? liveResizeDraft.h : docH;
+
+          const x0 = vp.tx + rx * vp.scale;
+          const y0 = vp.ty + ry * vp.scale;
+          const sw = rw * vp.scale;
+          const sh = rh * vp.scale;
+          const x1 = x0 + sw;
+          const y1 = y0 + sh;
+          const xm = x0 + sw * 0.5;
+          const ym = y0 + sh * 0.5;
+
+          const origX0 = vp.tx;
+          const origY0 = vp.ty;
+          const origW = docW * vp.scale;
+          const origH = docH * vp.scale;
+          const isDragging = Boolean(liveResizeDraft);
+          const deltaW = Math.round(rw - docW);
+          const deltaH = Math.round(rh - docH);
+
+          type EdgeHandle = 't' | 'b' | 'l' | 'r' | 'tl' | 'tr' | 'bl' | 'br';
+          const handleToAnchor = (
+            h: EdgeHandle
+          ): 'tl' | 'tc' | 'tr' | 'ml' | 'mc' | 'mr' | 'bl' | 'bc' | 'br' => {
+            switch (h) {
+              case 'r':
+                return 'ml';
+              case 'l':
+                return 'mr';
+              case 'b':
+                return 'tc';
+              case 't':
+                return 'bc';
+              case 'tl':
+                return 'br';
+              case 'tr':
+                return 'bl';
+              case 'bl':
+                return 'tr';
+              case 'br':
+                return 'tl';
+            }
+          };
+
+          const startDrag = (handle: EdgeHandle) => (e: React.PointerEvent<HTMLDivElement>) => {
+            e.preventDefault();
+            e.stopPropagation();
+            try {
+              e.currentTarget.setPointerCapture(e.pointerId);
+            } catch {}
+            liveResizeDragRef.current = {
+              handle,
+              startClientX: e.clientX,
+              startClientY: e.clientY,
+              startW: docW,
+              startH: docH,
+              curX: 0,
+              curY: 0,
+              curW: docW,
+              curH: docH,
+            };
+            setLiveResizeDraft({ handle, x: 0, y: 0, w: docW, h: docH });
+          };
+
+          const moveDrag = (e: React.PointerEvent<HTMLDivElement>) => {
+            const d = liveResizeDragRef.current;
+            if (!d) return;
+            e.preventDefault();
+            e.stopPropagation();
+            const scale = Math.max(0.05, vpRef.current.scale);
+            const dxDoc = (e.clientX - d.startClientX) / scale;
+            const dyDoc = (e.clientY - d.startClientY) / scale;
+
+            let nx = 0;
+            let ny = 0;
+            let nw = d.startW;
+            let nh = d.startH;
+
+            if (d.handle.includes('r')) {
+              nw = clamp(Math.round(d.startW + dxDoc), 64, 4096);
+            }
+            if (d.handle.includes('l')) {
+              nw = clamp(Math.round(d.startW - dxDoc), 64, 4096);
+              nx = d.startW - nw;
+            }
+            if (d.handle.includes('b')) {
+              nh = clamp(Math.round(d.startH + dyDoc), 64, 4096);
+            }
+            if (d.handle.includes('t')) {
+              nh = clamp(Math.round(d.startH - dyDoc), 64, 4096);
+              ny = d.startH - nh;
+            }
+
+            d.curX = nx;
+            d.curY = ny;
+            d.curW = nw;
+            d.curH = nh;
+            setLiveResizeDraft({ handle: d.handle, x: nx, y: ny, w: nw, h: nh });
+          };
+
+          const endDrag = (commit: boolean) => (e: React.PointerEvent<HTMLDivElement>) => {
+            const d = liveResizeDragRef.current;
+            if (!d) return;
+            e.preventDefault();
+            e.stopPropagation();
+            try {
+              if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+                e.currentTarget.releasePointerCapture(e.pointerId);
+              }
+            } catch {}
+            liveResizeDragRef.current = null;
+            setLiveResizeDraft(null);
+            if (commit && (d.curW !== d.startW || d.curH !== d.startH)) {
+              onCommitLiveResize?.(d.curW, d.curH, liveResizeMode, handleToAnchor(d.handle));
+            }
+          };
+
+          const stripThick = 24;
+          const cornerHit = 34;
+
+          return (
+            <div className="pointer-events-none absolute inset-0 z-20 overflow-hidden">
+              {/* Crisp live preview frame & guides */}
+              <svg className="pointer-events-none absolute inset-0 w-full h-full overflow-visible">
+                {isDragging && liveResizeMode === 'canvas' && (
+                  <path
+                    d={`M -10000 -10000 H 20000 V 20000 H -10000 Z M ${x0} ${y0} H ${x1} V ${y1} H ${x0} Z`}
+                    fill="rgba(8, 8, 12, 0.48)"
+                    fillRule="evenodd"
+                  />
+                )}
+                {isDragging && (
+                  <rect
+                    x={origX0}
+                    y={origY0}
+                    width={origW}
+                    height={origH}
+                    fill="none"
+                    stroke="rgba(255,255,255,0.45)"
+                    strokeWidth={1.25}
+                    strokeDasharray="6 5"
+                  />
+                )}
+                {isDragging && liveResizeMode === 'scale' && (
+                  <rect
+                    x={x0}
+                    y={y0}
+                    width={sw}
+                    height={sh}
+                    fill="rgba(69,132,243,0.12)"
+                  />
+                )}
+                {/* Active canvas border */}
+                <rect
+                  x={x0}
+                  y={y0}
+                  width={sw}
+                  height={sh}
+                  fill="none"
+                  stroke="#4584f3"
+                  strokeWidth={isDragging ? 2.25 : 1.75}
+                />
+                {/* Corner dots */}
+                {[
+                  [x0, y0],
+                  [x1, y0],
+                  [x1, y1],
+                  [x0, y1],
+                ].map(([hx, hy], idx) => (
+                  <circle
+                    key={idx}
+                    cx={hx}
+                    cy={hy}
+                    r={6.5}
+                    fill="#ffffff"
+                    stroke="#4584f3"
+                    strokeWidth={2.5}
+                  />
+                ))}
+                {/* Edge pill grips */}
+                <rect x={xm - 18} y={y0 - 4} width={36} height={8} rx={4} fill="#ffffff" stroke="#4584f3" strokeWidth={1.75} />
+                <rect x={xm - 18} y={y1 - 4} width={36} height={8} rx={4} fill="#ffffff" stroke="#4584f3" strokeWidth={1.75} />
+                <rect x={x0 - 4} y={ym - 18} width={8} height={36} rx={4} fill="#ffffff" stroke="#4584f3" strokeWidth={1.75} />
+                <rect x={x1 - 4} y={ym - 18} width={8} height={36} rx={4} fill="#ffffff" stroke="#4584f3" strokeWidth={1.75} />
+              </svg>
+
+              {/* Live drag dimensions badge right next to the active box */}
+              {isDragging && (
+                <div
+                  style={{
+                    left: `${Math.round(xm)}px`,
+                    top: `${Math.round(Math.max(60, y0 - 20))}px`,
+                  }}
+                  className="pointer-events-none absolute -translate-x-1/2 -translate-y-full px-2.5 py-1 rounded-lg bg-[#141418]/95 border border-[#4584f3] shadow-xl flex items-center gap-2 whitespace-nowrap"
+                >
+                  <span className="text-[11px] font-mono font-semibold tabular-nums text-white">
+                    {Math.round(rw)} × {Math.round(rh)} px
+                  </span>
+                  {(deltaW !== 0 || deltaH !== 0) && (
+                    <span className="text-[10px] font-mono tabular-nums text-[#8ab4ff]">
+                      ({deltaW >= 0 ? `+${deltaW}` : deltaW}, {deltaH >= 0 ? `+${deltaH}` : deltaH})
+                    </span>
+                  )}
+                </div>
+              )}
+
+              {/* Generous edge drag strips (positioned slightly outside edge so drawing near edges stays natural) */}
+              <div
+                onPointerDown={startDrag('t')}
+                onPointerMove={moveDrag}
+                onPointerUp={endDrag(true)}
+                onPointerCancel={endDrag(false)}
+                title="Drag top edge to resize canvas"
+                style={{
+                  left: `${x0 + cornerHit * 0.5}px`,
+                  top: `${y0 - stripThick * 0.72}px`,
+                  width: `${Math.max(24, sw - cornerHit)}px`,
+                  height: `${stripThick}px`,
+                  touchAction: 'none',
+                }}
+                className="pointer-events-auto absolute cursor-ns-resize"
+              />
+              <div
+                onPointerDown={startDrag('b')}
+                onPointerMove={moveDrag}
+                onPointerUp={endDrag(true)}
+                onPointerCancel={endDrag(false)}
+                title="Drag bottom edge to resize canvas"
+                style={{
+                  left: `${x0 + cornerHit * 0.5}px`,
+                  top: `${y1 - stripThick * 0.28}px`,
+                  width: `${Math.max(24, sw - cornerHit)}px`,
+                  height: `${stripThick}px`,
+                  touchAction: 'none',
+                }}
+                className="pointer-events-auto absolute cursor-ns-resize"
+              />
+              <div
+                onPointerDown={startDrag('l')}
+                onPointerMove={moveDrag}
+                onPointerUp={endDrag(true)}
+                onPointerCancel={endDrag(false)}
+                title="Drag left edge to resize canvas"
+                style={{
+                  left: `${x0 - stripThick * 0.72}px`,
+                  top: `${y0 + cornerHit * 0.5}px`,
+                  width: `${stripThick}px`,
+                  height: `${Math.max(24, sh - cornerHit)}px`,
+                  touchAction: 'none',
+                }}
+                className="pointer-events-auto absolute cursor-ew-resize"
+              />
+              <div
+                onPointerDown={startDrag('r')}
+                onPointerMove={moveDrag}
+                onPointerUp={endDrag(true)}
+                onPointerCancel={endDrag(false)}
+                title="Drag right edge to resize canvas"
+                style={{
+                  left: `${x1 - stripThick * 0.28}px`,
+                  top: `${y0 + cornerHit * 0.5}px`,
+                  width: `${stripThick}px`,
+                  height: `${Math.max(24, sh - cornerHit)}px`,
+                  touchAction: 'none',
+                }}
+                className="pointer-events-auto absolute cursor-ew-resize"
+              />
+
+              {/* Generous corner drag targets */}
+              {(
+                [
+                  ['tl', x0, y0, 'cursor-nwse-resize'],
+                  ['tr', x1, y0, 'cursor-nesw-resize'],
+                  ['bl', x0, y1, 'cursor-nesw-resize'],
+                  ['br', x1, y1, 'cursor-nwse-resize'],
+                ] as const
+              ).map(([id, cx, cy, cursorCls]) => (
+                <div
+                  key={id}
+                  onPointerDown={startDrag(id)}
+                  onPointerMove={moveDrag}
+                  onPointerUp={endDrag(true)}
+                  onPointerCancel={endDrag(false)}
+                  title="Drag corner to resize canvas"
+                  style={{
+                    left: `${cx - cornerHit * 0.5}px`,
+                    top: `${cy - cornerHit * 0.5}px`,
+                    width: `${cornerHit}px`,
+                    height: `${cornerHit}px`,
+                    touchAction: 'none',
+                  }}
+                  className={`pointer-events-auto absolute ${cursorCls}`}
+                />
+              ))}
+
+              {/* Floating live resize bar (front green Done tick, Bounds/Scale toggle, Size modal trigger) */}
+              <div
+                className="pointer-events-auto absolute bottom-4 left-1/2 -translate-x-1/2 flex items-center gap-1.5 px-1.5 py-1 rounded-xl bg-[#18181f]/95 border border-[#343440] shadow-2xl whitespace-nowrap"
+                onPointerDown={(e) => e.stopPropagation()}
+              >
+                <button
+                  type="button"
+                  onClick={onCloseLiveResize}
+                  title="Done resizing"
+                  aria-label="Done resizing"
+                  className="h-7 px-2 rounded-lg bg-[#22c55e] hover:bg-[#16a34a] text-[#052e16] font-semibold text-[11px] inline-flex items-center gap-1 cursor-pointer transition-colors"
+                >
+                  <Check className="w-3.5 h-3.5 stroke-[2.75]" />
+                  <span>Done</span>
+                </button>
+                <div className="h-4 w-px bg-[#343440]" />
+                <span className="px-1 text-[11px] font-mono tabular-nums text-[#eceef2]">
+                  {Math.round(rw)} × {Math.round(rh)}
+                </span>
+                <div className="flex items-center rounded-lg bg-[#24242b] p-0.5 border border-[#343440]">
+                  <button
+                    type="button"
+                    onClick={() => onLiveResizeModeChange?.('canvas')}
+                    className={`h-6 px-2 rounded-md text-[10.5px] font-medium cursor-pointer transition-colors ${
+                      liveResizeMode === 'canvas'
+                        ? 'bg-[#4584f3] text-white'
+                        : 'text-[#989aa6] hover:text-white'
+                    }`}
+                  >
+                    Bounds
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onLiveResizeModeChange?.('scale')}
+                    className={`h-6 px-2 rounded-md text-[10.5px] font-medium cursor-pointer transition-colors ${
+                      liveResizeMode === 'scale'
+                        ? 'bg-[#4584f3] text-white'
+                        : 'text-[#989aa6] hover:text-white'
+                    }`}
+                  >
+                    Scale
+                  </button>
+                </div>
+                {onOpenResizeModal && (
+                  <button
+                    type="button"
+                    onClick={onOpenResizeModal}
+                    title="Enter exact dimensions or presets"
+                    aria-label="Exact canvas size"
+                    className="h-7 px-2 rounded-lg bg-[#24242b] hover:bg-[#2e2e38] border border-[#343440] text-[10.5px] font-medium text-[#d4d6de] hover:text-white inline-flex items-center gap-1 cursor-pointer transition-colors"
+                  >
+                    <SlidersHorizontal className="w-3 h-3" />
+                    <span>Size…</span>
+                  </button>
+                )}
+              </div>
+            </div>
+          );
+        })()}
       </div>
     );
   }

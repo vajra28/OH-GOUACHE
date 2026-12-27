@@ -121,9 +121,16 @@ function openDb(): Promise<IDBDatabase | null> {
         };
         resolve(db);
       };
-      req.onerror = () => resolve(null);
-      req.onblocked = () => resolve(null);
+      req.onerror = () => {
+        dbPromise = null;
+        resolve(null);
+      };
+      req.onblocked = () => {
+        dbPromise = null;
+        resolve(null);
+      };
     } catch {
+      dbPromise = null;
       resolve(null);
     }
   });
@@ -259,7 +266,19 @@ export async function savePageDocument(
   meta: SketchbookPageMeta,
   data: SketchbookPageData
 ): Promise<void> {
-  const db = await openDb();
+  const attemptWrite = async (db: IDBDatabase): Promise<void> => {
+    const tx = db.transaction([STORE_PAGES, STORE_PAGE_DATA, STORE_ALBUMS], 'readwrite');
+    tx.objectStore(STORE_PAGES).put(meta);
+    tx.objectStore(STORE_PAGE_DATA).put(data);
+    const albStore = tx.objectStore(STORE_ALBUMS);
+    const existingAlb = (await idbReq(albStore.get(meta.albumId))) as SketchbookAlbum | undefined;
+    if (existingAlb) {
+      albStore.put({ ...existingAlb, updatedAt: Date.now() });
+    }
+    await idbTxDone(tx);
+  };
+
+  let db = await openDb();
   if (!db) {
     memPages.set(meta.id, meta);
     memPageData.set(meta.id, data);
@@ -267,15 +286,20 @@ export async function savePageDocument(
     if (alb) memAlbums.set(alb.id, { ...alb, updatedAt: Date.now() });
     return;
   }
-  const tx = db.transaction([STORE_PAGES, STORE_PAGE_DATA, STORE_ALBUMS], 'readwrite');
-  tx.objectStore(STORE_PAGES).put(meta);
-  tx.objectStore(STORE_PAGE_DATA).put(data);
-  const albStore = tx.objectStore(STORE_ALBUMS);
-  const existingAlb = (await idbReq(albStore.get(meta.albumId))) as SketchbookAlbum | undefined;
-  if (existingAlb) {
-    albStore.put({ ...existingAlb, updatedAt: Date.now() });
+  try {
+    await attemptWrite(db);
+  } catch (err) {
+    const name = err instanceof Error ? err.name : '';
+    if (name === 'InvalidStateError' || name === 'TransactionInactiveError') {
+      dbPromise = null;
+      db = await openDb();
+      if (db) {
+        await attemptWrite(db);
+        return;
+      }
+    }
+    throw err;
   }
-  await idbTxDone(tx);
 }
 
 export async function loadPageData(pageId: string): Promise<SketchbookPageData | null> {
@@ -381,13 +405,21 @@ export async function deletePageDocument(pageId: string): Promise<void> {
  */
 export function canvasToPngBlob(canvas: HTMLCanvasElement): Promise<Blob> {
   return new Promise<Blob>((resolve, reject) => {
-    canvas.toBlob(
-      (blob) => {
-        if (blob) resolve(blob);
-        else reject(new Error('Failed to encode layer PNG'));
-      },
-      'image/png'
-    );
+    if (!canvas || canvas.width <= 0 || canvas.height <= 0) {
+      reject(new Error('Cannot encode empty canvas'));
+      return;
+    }
+    try {
+      canvas.toBlob(
+        (blob) => {
+          if (blob) resolve(blob);
+          else reject(new Error('Failed to encode layer PNG'));
+        },
+        'image/png'
+      );
+    } catch (err) {
+      reject(err instanceof Error ? err : new Error('Failed to encode layer PNG'));
+    }
   });
 }
 

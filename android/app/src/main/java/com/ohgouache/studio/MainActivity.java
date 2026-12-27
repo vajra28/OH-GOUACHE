@@ -141,10 +141,20 @@ public class MainActivity extends BridgeActivity {
                     ContentResolver resolver = getContentResolver();
                     Uri uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values);
                     if (uri != null) {
+                        boolean wroteOk = false;
                         try (OutputStream out = resolver.openOutputStream(uri)) {
                             if (out != null) {
                                 out.write(bytes);
+                                out.flush();
+                                wroteOk = true;
                             }
+                        } catch (Exception writeErr) {
+                            resolver.delete(uri, null, null);
+                            throw writeErr;
+                        }
+                        if (!wroteOk) {
+                            resolver.delete(uri, null, null);
+                            return false;
                         }
                         values.clear();
                         values.put(MediaStore.Images.Media.IS_PENDING, 0);

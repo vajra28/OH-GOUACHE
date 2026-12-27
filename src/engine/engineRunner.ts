@@ -673,10 +673,13 @@ export async function runGouacheRender(input: RenderTaskInput): Promise<RenderRe
     input.kind === 'washBrush' ||
     input.kind === 'watercolorBrush' ||
     input.kind === 'gouachePro' ||
+    input.kind === 'oilPro' ||
+    input.kind === 'proBrush' ||
+    input.proMode ||
     input.pureNoise ||
     input.hatchingCharcoal ||
     input.mixerLasso
-      ? 65_000
+      ? 16_000
       : 165_000;
   if (pxCount <= syncLimit) {
     return runSync(input);

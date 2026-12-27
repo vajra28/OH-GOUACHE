@@ -370,7 +370,7 @@ function populateReliefFromBlurredRegion(
       const dB = bBuf[li] - blurB4[li];
       const chromaStep = Math.sqrt(dR * dR + dG * dG + dB * dB);
 
-      const weave = CANVAS_WEAVE[wy + (gx & WEAVE_MASK)];
+      const weave = weaveGain !== 0 ? CANVAS_WEAVE[wy + (gx & WEAVE_MASK)] : 0;
       const paperSample = samplePaperToothInv(gx, gy, invPaperScale, useColdPress);
       const paperH = paperSample - 0.5;
 
@@ -497,11 +497,27 @@ export function buildCanvasReliefField(
   const relief = canReuse ? reuseField!.relief : new Uint8Array(totalPx);
 
   if (canReuse && !reuseField!.empty) {
-    height.fill(0);
-    dhdx.fill(0);
-    dhdy.fill(0);
-    gloss.fill(0);
-    relief.fill(0);
+    const obx0 = clamp(reuseField!.bx0, 0, W - 1);
+    const oby0 = clamp(reuseField!.by0, 0, H - 1);
+    const obx1 = clamp(reuseField!.bx0 + reuseField!.bw, obx0, W);
+    const oby1 = clamp(reuseField!.by0 + reuseField!.bh, oby0, H);
+    if (obx0 === 0 && oby0 === 0 && obx1 === W && oby1 === H) {
+      height.fill(0);
+      dhdx.fill(0);
+      dhdy.fill(0);
+      gloss.fill(0);
+      relief.fill(0);
+    } else {
+      for (let gy = oby0; gy < oby1; gy++) {
+        const start = gy * W + obx0;
+        const end = gy * W + obx1;
+        height.fill(0, start, end);
+        dhdx.fill(0, start, end);
+        dhdy.fill(0, start, end);
+        gloss.fill(0, start, end);
+        relief.fill(0, start, end);
+      }
+    }
   }
 
   let minX = W;
@@ -999,9 +1015,9 @@ export function applyCanvasWetLight(
 
       const nDotL = nxi * lVecX + nyi * lVecY + nzi * lVecZ;
 
-      // Blinn-Phong half-vector H = normalize(L + (0,0,1))
+      // Blinn-Phong half-vector H = normalize(L + (0,0,1)) using exact identity |L + Z|^2 = 2 + 2*lVecZ
       const hZ0 = lVecZ + 1;
-      const invHalf = 1 / Math.sqrt(lVecX * lVecX + lVecY * lVecY + hZ0 * hZ0);
+      const invHalf = 1 / Math.sqrt(2 + 2 * lVecZ);
       const hVecX = lVecX * invHalf;
       const hVecY = lVecY * invHalf;
       const hVecZ = hZ0 * invHalf;
